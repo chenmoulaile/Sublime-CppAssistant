@@ -30,6 +30,11 @@ import collections
 import re
 import time
 
+try:
+    from . import ca_types
+except ImportError:  # direct module import used by standalone tooling
+    import ca_types
+
 
 # ---------------------------------------------------------------------------
 # Public data objects
@@ -145,7 +150,7 @@ class Analysis(object):
         "type_scopes", "includes", "using_std", "diags", "lex_diags",
         "comment_ranges", "line_starts", "line_states", "lex_ms", "parse_ms",
         "total_ms", "completion_cache", "text_len", "incremental",
-        "reused_tokens", "auto_types", "parser_checkpoint",
+        "reused_tokens", "auto_types", "parser_checkpoint", "macros",
     )
 
     def __init__(self):
@@ -175,6 +180,8 @@ class Analysis(object):
         self.incremental = False
         self.reused_tokens = 0
         self.auto_types = None
+        # Structured #define metadata used by type/member completion.
+        self.macros = {}
         # Prefix parser snapshot used to resume parsing after a small edit.
         self.parser_checkpoint = None
 
@@ -1031,6 +1038,7 @@ class _Parser(object):
         # #define 出过的宏名：`#define ll long long` 后，ll 用作参数类型
         # 的原型不能因参数无类型词而被当成函数风格初始化。
         self.macro_names = set()
+        self.macros = {}
         self.includes = []
         self.using_std = False
         self.diags = []
@@ -1043,6 +1051,15 @@ class _Parser(object):
     def _text(self, idx):
         tok = self.tokens[idx]
         return self.text[tok.start:tok.end]
+
+    def _alias_map(self):
+        out = {}
+        for name, symbols in self.by_name.items():
+            for sym in reversed(symbols):
+                if sym.kind == "alias":
+                    out[name] = sym.type
+                    break
+        return out
 
     def _tok(self, idx):
         return self.tokens[idx]
@@ -1203,6 +1220,7 @@ class _Parser(object):
             "type_scopes": new_type_scopes,
             "type_names": set(self.type_names),
             "macro_names": set(self.macro_names),
+            "macros": dict(self.macros),
             "includes": list(self.includes),
             "using_std": self.using_std,
             # Diagnostic objects are immutable once created; copying the
@@ -1238,6 +1256,7 @@ class _Parser(object):
         p.type_scopes = cp["type_scopes"]
         p.type_names = cp["type_names"]
         p.macro_names = cp["macro_names"]
+        p.macros = cp["macros"]
         p.includes = cp["includes"]
         p.using_std = cp["using_std"]
         p.diags = cp["diags"]
@@ -1918,6 +1937,21 @@ class _Parser(object):
                 first in self.type_names or first in ("struct", "class",
                                                      "enum", "union"):
             pass
+        elif first in self.macros:
+            # Macros are types only when their replacement expands to a
+            # known/user type.  Function-like macros need the concrete
+            # template arguments from this declaration before they can be
+            # classified; numeric/statement macros must not create variables.
+            candidate_end = type_start + 1
+            if candidate_end < end and self._text(candidate_end) == "<":
+                close = self._find_angle_close(candidate_end, end)
+                if close > 0:
+                    candidate_end = close + 1
+            candidate = " ".join(texts[type_start - start:candidate_end - start])
+            if not ca_types.is_type_like(
+                    candidate, self._alias_map(), self.macros, self.using_std,
+                    self.type_names):
+                return
         elif first_tok.kind == "id" and first[:1].isupper():
             pass
         else:
@@ -2129,11 +2163,20 @@ class _Parser(object):
         m = re.match(r"define\s+([A-Za-z_]\w*)", body)
         if m:
             name = m.group(1)
-            value = body[m.end():].strip()
+            parsed = ca_types.parse_macros(raw)
+            macro = parsed.get(name)
+            if macro is None:
+                value = body[m.end():].strip()
+                macro = ca_types.Macro(name, [], value or "macro", False,
+                                       tok.start, tok.line, tok.col)
+            else:
+                macro.offset = tok.start
+                macro.line = tok.line
+                macro.col = tok.col
             self.macro_names.add(name)
+            self.macros[name] = macro
             self._add_symbol(self.global_scope, name, "macro",
-                             value or "macro",
-                             "#define " + name + (" " + value if value else ""),
+                             macro.body or "macro", macro.definition(),
                              tok.start, tok.start, tok.line, tok.col, True)
             return
         m = re.match(r"(if|ifdef|ifndef)\b", body)
@@ -2330,26 +2373,8 @@ def _split_type_args(text):
 
 
 def _container_type_args(type_text):
-    """``map<string, int>`` -> ``("map", ["string", "int"])``。
-
-    声明的类型是 token 拼接出来的（``std :: vector < int >``），这里先把
-    ``:: < > ,`` 两侧的空白压掉，否则 ``vector `` 带尾空格，查不到成员表。
-    """
-    s = str(type_text or "").strip()
-    for word in ("const", "volatile", "typename"):
-        s = re.sub(r"\b" + word + r"\b", " ", s)
-    s = s.replace("&", " ").replace("*", " ").strip()
-    s = re.sub(r"\s*::\s*", "::", s)
-    s = re.sub(r"\s*<\s*", "<", s)
-    s = re.sub(r"\s*>\s*", ">", s)
-    s = re.sub(r"\s*,\s*", ", ", s)
-    if s.startswith("std::"):
-        s = s[5:]
-    if "<" not in s or not s.endswith(">"):
-        return s.split("::")[-1], []
-    head = s[:s.index("<")].strip()
-    args = _split_type_args(s[s.index("<") + 1:-1])
-    return head.split("::")[-1].strip(), args
+    """``map<string, int>`` -> ``("map", ["string", "int"])``。"""
+    return ca_types.container_type_args(type_text)
 
 
 _STD_MEMBER_DB = None
@@ -2592,6 +2617,7 @@ class FastEngine(object):
         a.type_scopes = parser.type_scopes
         a.includes = parser.includes
         a.using_std = parser.using_std
+        a.macros = parser.macros
         a.token_scope = parser.token_scope
         a.parser_checkpoint = parser.checkpoint
         a.lex_ms = (t1 - t0) * 1000.0
@@ -2699,6 +2725,7 @@ class FastEngine(object):
         a.type_scopes = parser.type_scopes
         a.includes = parser.includes
         a.using_std = parser.using_std
+        a.macros = parser.macros
         a.token_scope = parser.token_scope
         a.parser_checkpoint = parser.checkpoint
         a.incremental = True
@@ -2896,27 +2923,27 @@ class FastEngine(object):
                 target = sym.target_scope
             if sym is not None and target is None:
                 raw_type = sym.type or ""
-                type_name = _strip_type(raw_type)
-                template_args = _extract_template_args(raw_type)
-                # typedef / using 别名：VI -> std::vector<int>。不跟随
-                # 这一步，`typedef vector<int> VI; VI a; a.` 就没有成员。
-                # 别名可以多级嵌套（B -> A -> vector<int>），循环跟随，
-                # visited 防止自引用/环导致死循环。
-                visited_alias = set()
-                while type_name and type_name not in visited_alias:
-                    visited_alias.add(type_name)
-                    alias = self._lookup(a, type_name, offset)
-                    if alias is None or alias.kind != "alias":
-                        break
-                    next_raw = alias.type or ""
-                    if not next_raw or next_raw == raw_type:
-                        break
-                    raw_type = next_raw
-                    type_name = _strip_type(raw_type)
-                    template_args = _extract_template_args(raw_type)
-                resolved = raw_type
+                aliases = {}
+                macros = {}
+                known_types = set(a.type_scopes)
+                for candidate in a.symbols:
+                    if candidate.name_offset >= offset:
+                        continue
+                    if candidate.kind == "alias":
+                        aliases[candidate.name] = candidate.type
+                    elif candidate.kind in ("type", "template type"):
+                        known_types.add(candidate.name)
+                for name, macro in a.macros.items():
+                    if macro.offset < offset:
+                        macros[name] = macro
+                # One resolver handles language aliases, object-like macros,
+                # function-like macro instantiation and nested alias chains.
+                resolved = ca_types.resolve_type(
+                    raw_type, aliases, macros, a.using_std, known_types)
+                type_name = ca_types.type_base_name(resolved)
+                template_args = _extract_template_args(resolved)
             elif sym is None:
-                type_name = receiver
+                type_name = ca_types.type_base_name(receiver)
                 resolved = receiver
             if target is None and type_name:
                 target = a.type_scopes.get(type_name)

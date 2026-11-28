@@ -12,6 +12,11 @@
 
 import re
 
+try:
+    from . import ca_types
+except ImportError:  # direct module import used by standalone tooling
+    import ca_types
+
 from .ca_stdlib_data import (
     MEMBERS_DB_FAST, GENERIC_MEMBERS_FAST, STD_ITEMS_ALL,
     KEYWORDS,
@@ -614,6 +619,9 @@ def build_env(text):
         "elems": {},
         "var_types": {},
         "param_types": {},
+        "aliases": {},
+        "macros": {},
+        "type_names": set(ca_types.STD_TYPE_BASES),
         # 变量声明处的名字偏移，用于补全时剔除"光标之后才声明"的符号
         # （C++ 同作用域名字在使用点之后声明则此处不可见）。
         "var_positions": {},
@@ -631,6 +639,19 @@ def build_env(text):
     iters = env["iters"]
     var_types = env["var_types"]
     param_types = env["param_types"]
+    aliases = env["aliases"]
+    macros = ca_types.parse_macros(text)
+    env["macros"] = macros
+    type_names = env["type_names"]
+    for match in _USING_ALIAS_DECL_RE.finditer(text):
+        aliases[match.group(1)] = _collapse_ws(match.group(2))
+        type_names.add(match.group(1))
+    for match in _TYPEDEF_DECL_RE.finditer(text):
+        aliases[match.group(2)] = _collapse_ws(match.group(1))
+        type_names.add(match.group(2))
+    for regex in (_STRUCT_RE, _ENUM_RE):
+        for match in regex.finditer(text):
+            type_names.add(match.group(1))
 
     for kind, targs, name, kind_start, name_start in \
             _iter_decl_matches(text):
@@ -652,6 +673,28 @@ def build_env(text):
         if type_text:
             var_types[name] = type_text
 
+    # Declarations whose type is a using/typedef alias or a type macro.  The
+    # template body is deliberately greedy up to the statement delimiter so
+    # nested forms such as Vec<std::vector<int>> remain intact.
+    alias_names = sorted(set(aliases) | set(macros), key=len, reverse=True)
+    if alias_names:
+        names_re = "|".join(re.escape(name) for name in alias_names)
+        alias_decl_re = re.compile(
+            r"(?<![A-Za-z0-9_:])(?:const\s+)?(?P<type>" + names_re +
+            r"(?:\s*<[^;{}()]*>)?)\s*[&*]?\s*"
+            r"(?P<name>[A-Za-z_]\w*)\s*(?:=|;|\{)")
+        for match in alias_decl_re.finditer(text):
+            name = match.group("name")
+            if name in _CTRL_WORDS or name in var_types:
+                continue
+            raw_type = _collapse_ws(match.group("type"))
+            if not ca_types.is_type_like(
+                    raw_type, aliases, macros, env["using_std"], type_names):
+                continue
+            vars_[name] = (raw_type, "")
+            note_var_pos(name, match.start("name"))
+            var_types[name] = raw_type
+
     for name, ret, open_idx, close_idx in _function_signatures(text):
         params = text[open_idx + 1:close_idx]
         for part in _split_top_level(params):
@@ -666,6 +709,19 @@ def build_env(text):
             if rel != -1 and part.find(param_name) >= 0:
                 note_var_pos(param_name, open_idx + 1 + rel
                              + part.find(param_name))
+
+    # Resolve aliases/macros for type-environment lookup.  Keep the original
+    # var_types/param_types text for details and iterator/auto inference.
+    for name, raw_type in list(var_types.items()):
+        resolved = ca_types.resolve_type(
+            raw_type, aliases, macros, env["using_std"], type_names)
+        kind, args = ca_types.container_type_args(resolved)
+        vars_[name] = (kind, args)
+    for name, raw_type in param_types.items():
+        resolved = ca_types.resolve_type(
+            raw_type, aliases, macros, env["using_std"], type_names)
+        kind, args = ca_types.container_type_args(resolved)
+        vars_[name] = (kind, args)
 
     for m in _RANGEFOR_RE.finditer(text):
         elem, cont = m.group(1), m.group(2)
@@ -733,17 +789,7 @@ _AUTO_SET_TYPES = frozenset(("set", "multiset", "unordered_set",
 
 def _container_type_args(type_text):
     """``map<string, int>`` -> ``("map", ["string", "int"])``。"""
-    s = str(type_text or "").strip()
-    for word in ("const", "volatile", "typename"):
-        s = re.sub(r"\b" + word + r"\b", " ", s)
-    s = s.replace("&", " ").replace("*", " ").strip()
-    if s.startswith("std::"):
-        s = s[5:]
-    if "<" not in s or not s.endswith(">"):
-        return s.split("::")[-1], []
-    head = s[:s.index("<")].strip()
-    args = _split_args(s[s.index("<") + 1:-1])
-    return head.split("::")[-1], [a for a in args if a]
+    return ca_types.container_type_args(type_text)
 
 
 def _method_result_type(receiver_type, method):
@@ -767,6 +813,36 @@ def _method_result_type(receiver_type, method):
     return ""
 
 
+def _raw_type_parts(raw_type):
+    """Split a raw declaration type while preserving argument spacing."""
+    value = _collapse_ws(raw_type)
+    for word in ("const", "volatile", "typename"):
+        value = re.sub(r"\b" + word + r"\b", " ", value)
+    value = value.replace("&", " ").replace("*", " ").strip()
+    lt = value.find("<")
+    if lt < 0 or not value.endswith(">"):
+        return value.split("::")[-1].strip(), []
+    return value[:lt].split("::")[-1].strip(), \
+        _split_args(value[lt + 1:-1])
+
+
+def _receiver_info(env, name):
+    """Return ``(kind, args, resolved_type)`` for a receiver, or ``None``."""
+    raw_type = env.get("var_types", {}).get(name) or \
+        env.get("param_types", {}).get(name)
+    if not raw_type:
+        return None
+    raw_base, raw_args = _raw_type_parts(raw_type)
+    if raw_base not in env.get("aliases", {}) and \
+            raw_base not in env.get("macros", {}):
+        return raw_base, raw_args, raw_type
+    resolved = ca_types.resolve_type(
+        raw_type, env.get("aliases", {}), env.get("macros", {}),
+        bool(env.get("using_std")), env.get("type_names", set()))
+    kind, args = ca_types.container_type_args(resolved)
+    return kind, args, resolved
+
+
 def _resolve_receiver(env, receiver, accessor, char_before=None):
     """返回成员数据库键名，无法识别时返回 None。"""
     if not receiver:
@@ -776,12 +852,12 @@ def _resolve_receiver(env, receiver, accessor, char_before=None):
             return "cin"
         if receiver in ("cout", "cerr", "clog"):
             return "cout"
-        info = env["vars"].get(receiver)
+        info = _receiver_info(env, receiver)
         if info:
-            kind = info[0]
+            kind, args, _resolved = info
             if kind == _BASIC_STRING_KIND:
                 return _STRING_KIND
-            pbds = _pbds_receiver_kind(kind, info[1] or "")
+            pbds = _pbds_receiver_kind(kind, " ".join(args or []))
             if pbds is not None:
                 return pbds
             return kind
@@ -794,11 +870,11 @@ def _resolve_receiver(env, receiver, accessor, char_before=None):
     if accessor == "arrow":
         cont = env["iters"].get(receiver)
         if cont is not None:
-            info = env["vars"].get(cont)
+            info = _receiver_info(env, cont)
             if info and info[0] in _MAP_FAMILY:
                 return _PAIR_KIND
             return "generic"
-        info = env["vars"].get(receiver)
+        info = _receiver_info(env, receiver)
         if info and info[0] in _MAP_FAMILY:
             return _PAIR_KIND
         return "generic"
@@ -818,6 +894,10 @@ _STRUCT_RE = re.compile(r"\b(?:struct|class|union)\s+([A-Za-z_]\w*)")
 _ENUM_RE = re.compile(r"\benum(?:\s+class)?\s+([A-Za-z_]\w*)")
 _DEFINE_RE = re.compile(r"^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)", re.M)
 _ALIAS_RE = re.compile(r"\busing\s+([A-Za-z_]\w*)\s*=")
+_USING_ALIAS_DECL_RE = re.compile(
+    r"\busing\s+([A-Za-z_]\w*)\s*=\s*([^;]+);")
+_TYPEDEF_DECL_RE = re.compile(
+    r"\btypedef\s+([^;]+?)\s+([A-Za-z_]\w*)\s*;")
 _ARG_RE = re.compile(
     r"^(?P<type>.*?)\s*(?P<name>[A-Za-z_]\w*)\s*(?:=\s*.*)?$", re.S)
 _WHITESPACE_RE = re.compile(r"\s+")
@@ -943,6 +1023,9 @@ def user_items(text, env=None):
         end = text.find(u";", m.start())
         alias = _collapse_ws(text[m.start():end if end != -1 else m.end()])
         add(name, "t", u"类型别名", u"type alias", alias)
+    for m in _TYPEDEF_DECL_RE.finditer(text):
+        alias = _collapse_ws(u"typedef %s %s" % (m.group(1), m.group(2)))
+        add(m.group(2), "t", u"类型别名", u"type alias", alias)
     return items
 
 
@@ -1088,13 +1171,15 @@ def analyze(text, offset, cache_key=None, cache_version=None,
         if members is None:
             members = [] if key else GENERIC_MEMBERS_FAST
         targs = ""
-        info = env["vars"].get(receiver)
+        recv = receiver
+        info = _receiver_info(env, recv)
         if info is None and accessor == "arrow":
             cont = env["iters"].get(receiver)
             if cont is not None:
-                info = env["vars"].get(cont)
+                recv = cont
+                info = _receiver_info(env, recv)
         if info:
-            targs = info[1] or ""
+            targs = ", ".join(info[1] or "")
         for it in members:
             sig = _member_signature(key, targs, it["insert"])
             detail = sig or it["trigger"]
