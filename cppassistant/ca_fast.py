@@ -2549,11 +2549,8 @@ class FastEngine(object):
             if old.text is text or old.text == text:
                 old.version = version
                 return old
-            if old.version == version:
-                # Same revision but a different string object: trust it.
-                old.text = text
-                old.text_len = len(text)
-                return old
+            # ``version`` is supplied by callers and may be a weak checksum.
+            # Only full text equality can prove that an Analysis is reusable.
             analysis = self._incremental(old, text, cache_key, version)
         else:
             analysis = self._full(text, cache_key, version)

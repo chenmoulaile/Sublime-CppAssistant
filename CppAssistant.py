@@ -25,6 +25,7 @@ import tempfile
 import threading
 import time
 import zlib
+import hashlib
 import json
 import xml.etree.ElementTree as ET
 
@@ -816,6 +817,8 @@ def _apply_clangd_diagnostics_ui(uri):
         st = _lint_state.setdefault(view.id(), {})
         st["compiler"] = entries
         st["compiler_src_hash"] = None  # clangd 诊断无 src hash
+        st["compiler_stale"] = False
+        st["compiler_status"] = "ok"
         render_diagnostics(view.id())
     except Exception as e:
         _log_error("clangd diagnostics parse", e)
@@ -1540,44 +1543,50 @@ class CaEventListener(sublime_plugin.EventListener):
             bt = _basic_timers.pop(vid, None)
             if bt is not None:
                 bt.cancel()
-            btmr = threading.Timer(
-                0.06, lambda: sublime.set_timeout(
-                    lambda: run_basic_check(view), 0))
+            btmr = None
+
+            def fire_basic():
+                if _basic_timers.get(vid) is btmr:
+                    _basic_timers.pop(vid, None)
+                sublime.set_timeout(lambda: run_basic_check(view), 0)
+
+            btmr = threading.Timer(0.06, fire_basic)
             btmr.daemon = True
             btmr.start()
             _basic_timers[vid] = btmr
         # 第二级：完整检查。
         # lint_engine=clangd 时诊断由 publishDiagnostics 推送（LSP 式），
         # 不启动编译器进程；compiler 模式走编译器检查（防抖）。
-        # 兜底：若 clangd 客户端没就绪（例如用户手改设置文件选了 clangd，
-        # 没走切换命令的自动前置补足），不能既跳过编译器又没有 clangd
-        # 诊断——那样会静默丢掉所有完整检查（XC-new-3）。此时回退到
-        # 编译器检查，保证始终有一路诊断在工作。
-        # 注意：这里不主动启动 clangd——本函数在 Sublime 异步线程运行，
-        # 启动客户端是 UI 线程的职责（on_activated_async/on_post_save_async
-        # 已有 _warm_clangd_document）。在这里启动会引入跨线程竞态与异常
-        # 穿透，反而可能跳过编译器兜底（XC-new-5）。
+        # 客户端 ready 只代表进程可用，不代表当前视图能同步；未保存文件、
+        # 超大文件或 didChange 失败都必须回退编译器，不能静默零诊断。
         if str(_s("lint_engine", "compiler")) == "clangd":
             client = _clangd_state.get("client")
             if _clangd_enabled() and client is not None and client.is_ready():
-                # 编辑后必须把新文本推给 clangd（textDocument/didChange），
-                # 否则它不会重新诊断，删掉的错误会一直挂着（XC-new-12）。
-                # 防抖：只在停止输入 ~180ms 后同步一次，避免每次按键都发全文。
-                # 同一个回调里先清掉基于旧文本的诊断，再推送新文本；clangd
-                # 的新 publishDiagnostics 到达后会重绘最新结果。
+                sync = None
+
                 def sync_clangd():
+                    if _clangd_sync_timers.get(vid) is sync:
+                        _clangd_sync_timers.pop(vid, None)
                     if not view.is_valid():
                         return
                     # 只有真的发了 didChange（文本相对上次同步有变化）才清
-                    # 旧诊断：净零编辑（输入后删回原样）时 change_document
-                    # 不发 didChange、也就不会有新的 publishDiagnostics，
-                    # 此时若清空会让诊断永久消失（复查中等项）。
+                    # 旧诊断：净零编辑时 change_document 不发 didChange。
+                    fname = view.file_name()
+                    unsupported = not fname or view.size() > _CLANGD_MAX_CHARS
                     sent = _warm_clangd_document(view)
+                    st = _lint_state.setdefault(vid, {})
                     if sent:
-                        st = _lint_state.setdefault(vid, {})
                         if st.get("compiler"):
                             st["compiler"] = []
                             render_diagnostics(vid)
+                    elif unsupported or not client.has_document(fname):
+                        # ready 不等于可同步。保留旧标记并明确回退，避免
+                        # 未保存/超大视图表现为 clean。False 且文档已存在
+                        # 表示净零编辑，应保留 clangd 的现有诊断。
+                        st["compiler_stale"] = True
+                        st["compiler_status"] = "fallback"
+                        sublime.set_timeout(lambda: run_lint(view), 0)
+
                 old_sync = _clangd_sync_timers.pop(vid, None)
                 if old_sync is not None:
                     old_sync.cancel()
@@ -1587,11 +1596,9 @@ class CaEventListener(sublime_plugin.EventListener):
                 sync.start()
                 _clangd_sync_timers[vid] = sync
                 return
-        # 正在敲 `a.pu` 时编译器必然报 "has no member named 'pu'"，
-        # 这行红字只会打断输入；等本行改完整再检查。保存时（debounce=
-        # False）仍然检查，避免漏掉真实错误。
-        if debounce and _is_incomplete_member(view):
-            return
+        # 半成品成员表达式不再取消完整检查：编译器结果到达后，渲染层只
+        # 抑制光标仍停留处的 transient member 错误，其它诊断照常显示。
+        # 这样用户停在 `a.pu` 也不会永久失去 trailing 完整检查。
         t = _lint_timers.pop(vid, None)
         if t is not None:
             t.cancel()
@@ -1599,9 +1606,14 @@ class CaEventListener(sublime_plugin.EventListener):
         if delay <= 0:
             sublime.set_timeout(lambda: run_lint(view), 50)
         else:
-            tmr = threading.Timer(
-                delay, lambda: sublime.set_timeout(
-                    lambda: run_lint(view), 0))
+            tmr = None
+
+            def fire_lint():
+                if _lint_timers.get(vid) is tmr:
+                    _lint_timers.pop(vid, None)
+                sublime.set_timeout(lambda: run_lint(view), 0)
+
+            tmr = threading.Timer(delay, fire_lint)
             tmr.daemon = True
             tmr.start()
             _lint_timers[vid] = tmr
@@ -2043,7 +2055,9 @@ def _lint_work(view_id, src, workdir, fname, gen, ckey):
                 return
             st = _lint_state.setdefault(view_id, {})
             st["compiler"] = diags
-            st["compiler_src_hash"] = zlib.crc32(src.encode("utf-8"))
+            st["compiler_src_hash"] = _source_hash(src)
+            st["compiler_stale"] = False
+            st["compiler_status"] = "ok"
             _LINT_CACHE[view_id] = (ckey, diags)
             render_diagnostics(view_id)
 
@@ -2101,7 +2115,17 @@ def _lint_work(view_id, src, workdir, fname, gen, ckey):
             out = _compile_with_cmd(cmd_nopch, src, workdir, view_id)
 
     if out is None:
-        # 超时或被新检查取代：保留旧标记，不清屏
+        # 超时、启动失败或被新检查取代都不能表现为 clean。仅当前代次
+        # 负责更新状态；被取代的旧代次直接丢弃。
+        def done_incomplete():
+            if gen != _lint_gen.get(view_id):
+                return
+            st = _lint_state.setdefault(view_id, {})
+            st["compiler_stale"] = True
+            st["compiler_status"] = "timeout"
+            render_diagnostics(view_id)
+
+        sublime.set_timeout(done_incomplete, 0)
         return
     text = _decode(out)
     entries = ca_engine.parse_compiler_output(text)
@@ -2115,7 +2139,9 @@ def _lint_work(view_id, src, workdir, fname, gen, ckey):
             return
         st = _lint_state.setdefault(view_id, {})
         st["compiler"] = diags
-        st["compiler_src_hash"] = zlib.crc32(src.encode("utf-8"))
+        st["compiler_src_hash"] = _source_hash(src)
+        st["compiler_stale"] = False
+        st["compiler_status"] = "ok"
         _LINT_CACHE[view_id] = (ckey, diags)
         render_diagnostics(view_id)
 
@@ -2141,11 +2167,18 @@ def _lint_work_libclang(view_id, src, workdir, fname, gen, ckey):
             return
         st = _lint_state.setdefault(view_id, {})
         st["compiler"] = diags
-        st["compiler_src_hash"] = zlib.crc32(src.encode("utf-8"))
+        st["compiler_src_hash"] = _source_hash(src)
+        st["compiler_stale"] = False
+        st["compiler_status"] = "ok"
         _LINT_CACHE[view_id] = (ckey, diags)
         render_diagnostics(view_id)
 
     sublime.set_timeout(done, 0)
+
+
+def _source_hash(src):
+    """Strong content identity used to distinguish stale compiler results."""
+    return hashlib.sha256(src.encode("utf-8")).hexdigest()
 
 
 def _decode(b):
@@ -2213,8 +2246,9 @@ def run_basic_check(view):
     gen = _basic_gen.get(vid, 0) + 1
     _basic_gen[vid] = gen
     size = view.size()
-    src = view.substr(sublime.Region(0, min(size, 300000)))
-    src_hash = zlib.crc32(src.encode("utf-8"))
+    # 即时检查也必须覆盖全文；静默截断会让尾部错误表现为 clean。
+    src = view.substr(sublime.Region(0, size))
+    src_hash = _source_hash(src)
 
     def worker():
         try:
@@ -2250,16 +2284,15 @@ def run_basic_check(view):
             if not view.is_valid() or _basic_gen.get(vid) != gen:
                 return
             st = _lint_state.setdefault(vid, {})
-            # 关键修复：源文本已变, 立即清空过时的编译器诊断,
-            # 避免删除错误行后还要等 1s 才消除标记
-            comp = st.get("compiler")
-            # clangd 模式下 compiler 槽位存的是 publishDiagnostics，
-            # 没有 src hash；不要因为基础检查文本变了就把它清掉。
-            if comp and str(_s("lint_engine", "compiler")) != "clangd":
+            # 源码变化后旧 compiler 标记只能标 stale，不能清空：完整检查
+            # 超时或失败时仍需保留最后已知诊断，并明确显示结果不完整。
+            # clangd 的诊断没有 src hash，由其发布版本单独维护。
+            if str(_s("lint_engine", "compiler")) != "clangd":
                 last_hash = st.get("compiler_src_hash")
-                if last_hash != src_hash:
-                    st["compiler"] = []
-                    st["compiler_src_hash"] = src_hash
+                if last_hash != src_hash and \
+                        (st.get("compiler") or st.get("compiler_status") == "ok"):
+                    st["compiler_stale"] = True
+                    st["compiler_status"] = "pending"
             st["basic"] = diags
             st["basic_src_hash"] = src_hash
             render_diagnostics(vid)
@@ -2271,19 +2304,27 @@ def run_basic_check(view):
     th.start()
 
 
-def _is_incomplete_member(view):
-    """光标所在行是否正卡在未完成的成员访问上（``a.pu`` / ``p->``）。
-
-    这种半成品交给编译器必然得到 "has no member named 'pu'" 之类的红字，
-    对用户只是噪音；等这一行不再是未完成成员再检查即可。
-    """
+def _incomplete_member_line(view):
+    """返回光标仍在输入的成员表达式行；没有则返回 0。"""
     try:
         pt = view.sel()[0].begin()
-        line = view.substr(sublime.Region(view.line(pt).begin(), pt))
+        line_region = view.line(pt)
+        before = view.substr(sublime.Region(line_region.begin(), pt))
+        after = view.substr(sublime.Region(pt, line_region.end()))
+        # 光标停在分号/括号等后续语法前时，左侧片段不是正在输入的尾串。
+        if after.strip():
+            return 0
+        if re.search(r"(?:\.|->)\s*[A-Za-z_]\w*$", before) or \
+                re.search(r"(?:\.|->)\s*$", before):
+            return view.rowcol(pt)[0] + 1
     except Exception:
-        return False
-    return bool(re.search(r"(?:\.|->)\s*[A-Za-z_]\w*$", line)) or \
-        bool(re.search(r"(?:\.|->)\s*$", line))
+        pass
+    return 0
+
+
+def _is_incomplete_member(view):
+    """光标所在行是否正卡在未完成的成员访问上（``a.pu`` / ``p->``）。"""
+    return _incomplete_member_line(view) != 0
 
 
 def run_lint(view):
@@ -2299,17 +2340,15 @@ def run_lint(view):
     if not _s("enable_linting", True):
         return
     vid = view.id()
+    # 完整检查不能静默截断；编译器必须看到与编辑器一致的全文。
     src = view.substr(sublime.Region(0, view.size()))
-    if len(src) > 800000:
-        src = src[:800000]
     fname = view.file_name()
     if fname and os.path.isdir(os.path.dirname(fname)):
         workdir = os.path.dirname(fname)
     else:
         workdir = tempfile.gettempdir()
     compiler = find_compiler()
-    ckey = (zlib.crc32(src.encode("utf-8")), len(src),
-            _settings_sig(compiler))
+    ckey = (_source_hash(src), len(src), _settings_sig(compiler))
     st = _lint_state.setdefault(vid, {})
     cached = _LINT_CACHE.get(vid)
     # 无论是否命中缓存，都要先作废在途编译：否则"输入错误→删掉错误"回到
@@ -2327,8 +2366,12 @@ def run_lint(view):
         # 文本与设置都没变：直接复用上次结果，零延迟
         st["compiler"] = cached[1]
         st["compiler_src_hash"] = ckey[0]
+        st["compiler_stale"] = False
+        st["compiler_status"] = "ok"
         render_diagnostics(vid)
         return
+    st["compiler_stale"] = True
+    st["compiler_status"] = "pending"
     if compiler is not None or str(_s("lint_engine", "compiler")) == "libclang":
         view.set_status("ca_diag", _STATUS_LINTING[_display_language()])
     if str(_s("lint_engine", "compiler")) == "libclang" and \
@@ -2365,6 +2408,15 @@ _STATUS_CLEAN = {"en": u"\u2714 no syntax errors",
 _STATUS_LINTING = {"en": u"linting...",
                    "zh": u"正在语法检查...",
                    "both": u"正在语法检查(linting)..."}
+_STATUS_STALE = {"en": u" (stale)",
+                 "zh": u"（旧结果）",
+                 "both": u" (stale / 旧结果)"}
+_STATUS_PENDING = {"en": u"lint pending; showing last results",
+                   "zh": u"完整检查待完成；显示最后结果",
+                   "both": u"lint pending; showing last results / 完整检查待完成"}
+_STATUS_TIMEOUT = {"en": u"lint timed out or failed; results incomplete",
+                   "zh": u"完整检查超时或失败；结果不完整",
+                   "both": u"lint timed out or failed; results incomplete / 检查未完成"}
 _SEV_TAG = {"en": {True: u"[error]", False: u"[warning]"},
             "zh": {True: u"[错误]", False: u"[警告]"},
             "both": {True: u"[error / 错误]", False: u"[warning / 警告]"}}
@@ -2379,8 +2431,19 @@ def _loc_str(lang, line, col):
     return u"line %d:%d" % (line, col)
 
 
+_MEMBER_ERROR_RE = re.compile(
+    r"(?:has|have)\s+no\s+member\s+named|no\s+member\s+named|"
+    r"not\s+a\s+member\s+of|is\s+not\s+a\s+member", re.IGNORECASE)
+
+
+def _diag_identity(d):
+    """Only exact duplicates collapse; independent same-line findings survive."""
+    return (d.get("line"), d.get("col"), d.get("sev_en") or "",
+            d.get("code") or "", d.get("msg") or "")
+
+
 def render_diagnostics(view_id):
-    """合并两级检查结果并渲染：编译器结果按行优先，基础检查补充其余行。"""
+    """合并两级检查结果，按精确诊断身份去重后渲染。"""
     view = _view_by_id(view_id)
     if view is None or not view.is_valid():
         return
@@ -2402,10 +2465,19 @@ def render_diagnostics(view_id):
             filtered_comp.append(d)
         comp = filtered_comp
 
-    comp_lines = set(d["line"] for d in comp)
-    basic = [d for d in (st.get("basic") or [])
-             if d["line"] not in comp_lines]
-    diags = sorted(comp + basic, key=lambda x: (x["line"], x["col"]))
+    incomplete_line = _incomplete_member_line(view)
+    diags = []
+    seen = set()
+    for d in comp + list(st.get("basic") or []):
+        if incomplete_line and d.get("line") == incomplete_line and \
+                _MEMBER_ERROR_RE.search(d.get("msg") or ""):
+            continue
+        key = _diag_identity(d)
+        if key in seen:
+            continue
+        seen.add(key)
+        diags.append(d)
+    diags.sort(key=lambda x: (x["line"], x["col"]))
     _diag_items[view.id()] = diags
 
     err_regions = []
@@ -2415,6 +2487,7 @@ def render_diagnostics(view_id):
     n_err = n_warn = 0
     max_pt = view.size()
     lang = _display_language()
+    compiler_stale = bool(st.get("compiler_stale"))
 
     for d in diags:
         ln = max(int(d["line"]) - 1, 0)
@@ -2449,6 +2522,8 @@ def render_diagnostics(view_id):
         text = ca_engine.format_message(d.get("msg"), d.get("zh"), lang)
         if d.get("tier") == "basic":
             text = u"%s %s" % (_BASIC_TAG[lang], text)
+        elif compiler_stale:
+            text += _STATUS_STALE[lang]
         icon = u"\u2716" if is_err else u"\u26a0"
         color = "redish" if is_err else "yellowish"
         if _s("show_phantoms", True) and len(phantoms) < 40:
@@ -2493,8 +2568,18 @@ def render_diagnostics(view_id):
             _phantom_sets[view.id()] = ps
         ps.update(phantoms)
 
-    if n_err or n_warn:
-        view.set_status("ca_diag", _STATUS_COUNT[lang] % (n_err, n_warn))
+    if st.get("compiler_status") == "timeout":
+        status = _STATUS_TIMEOUT[lang]
+        if n_err or n_warn:
+            status += u" — " + (_STATUS_COUNT[lang] % (n_err, n_warn))
+        view.set_status("ca_diag", status)
+    elif n_err or n_warn:
+        status = _STATUS_COUNT[lang] % (n_err, n_warn)
+        if compiler_stale:
+            status += _STATUS_STALE[lang]
+        view.set_status("ca_diag", status)
+    elif compiler_stale:
+        view.set_status("ca_diag", _STATUS_PENDING[lang])
     elif comp or st.get("basic"):
         view.set_status("ca_diag", _STATUS_CLEAN[lang])
     else:

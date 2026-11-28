@@ -556,6 +556,30 @@ class IncrementalTests(unittest.TestCase):
         self.assertIs(a1, a2)
         self.assertEqual(self.engine.stats["incremental"], 0)
 
+    def test_same_text_with_different_version_hits_content_cache(self):
+        src = u"int a[2]; int main(){a[1];}\n"
+        first = self.engine.analyze(src, cache_key=10, version=1)
+        second = self.engine.analyze(src, cache_key=10, version=2)
+        self.assertIs(first, second)
+        self.assertEqual(second.version, 2)
+        self.assertEqual(self.engine.stats["analyses"], 1)
+
+    def test_crc32_collision_cannot_reuse_analysis_for_changed_text(self):
+        bad = u"int a[2]; int main(){a[2];} // 2P0lFAJ!"
+        good = u"int a[2]; int main(){a[1];} // AAAAAAAA"
+        self.assertEqual(len(bad), len(good))
+        import zlib
+        version = zlib.crc32(bad.encode("utf-8"))
+        self.assertEqual(version, 1022282438)
+        self.assertEqual(version, zlib.crc32(good.encode("utf-8")))
+        self.assertTrue(any(d["code"] == "array-bounds"
+                            for d in self.engine.diagnostics(
+                                bad, cache_key="view", version=version)))
+        self.assertEqual(self.engine.diagnostics(
+            good, cache_key="view", version=version), [])
+        analysis = self.engine.analyze(good, cache_key="view", version=version)
+        self.assertEqual(analysis.text, good)
+
     def test_edit_one_line_keeps_prefix_tokens(self):
         src = u"int a;\nint b;\nint c;\n"
         a1 = self.engine.analyze(src, cache_key=7, version=1)
