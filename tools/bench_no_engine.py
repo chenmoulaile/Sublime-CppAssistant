@@ -31,7 +31,7 @@ of the underlying call, which keeps "faster but returns nothing" from
 looking like an improvement.
 
 Usage (from the plugin root):
-    python tools/bench_no_engine.py [--repeat N]
+    python tools/bench_no_engine.py [--repeat N] [--json]
 
 stdout carries exactly one JSON document:
     {"repeat": N, "metrics": [{"name": ..., "value": <ms>, "items": <n>}]}
@@ -260,6 +260,11 @@ def main(argv=None):
     ap.add_argument("--repeat", type=int, default=5,
                     help="timed runs per scenario, median reported "
                          "(default: 5)")
+    # JSON is the only output format; the flag exists so callers can pass
+    # it explicitly without argparse rejecting it.
+    ap.add_argument("--json", action="store_true", default=True,
+                    help="write one JSON document to stdout (the default "
+                         "and only format)")
     args = ap.parse_args(argv)
     if args.repeat < 1:
         sys.stderr.write("error: --repeat must be >= 1\n")
