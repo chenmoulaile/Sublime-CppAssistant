@@ -14,7 +14,7 @@ for path in (ROOT, TESTS):
     if path not in sys.path:
         sys.path.insert(0, path)
 
-from cppassistant import ca_engine, ca_fast
+from cppassistant import ca_engine, ca_fast, ca_types
 from test_plugin_smoke import _build_sublime_stub
 
 
@@ -289,6 +289,127 @@ class MacroCompletionEntryTests(unittest.TestCase):
                                side_effect=RuntimeError("boom")):
             items, _ = self._query(marked, fast=True, vid=3)
         self.assertTrue(any(item["trigger"] == "push_back" for item in items))
+
+
+class UndefMacroTests(unittest.TestCase):
+    """#undef must remove macros from completion, typing and member lookup.
+
+    Regression for the 2026-11-28 no-engine audit: #undef was silently
+    ignored in ca_types.parse_macros, ca_fast._parse_pp and ca_engine.
+    """
+
+    def _fast(self, marked, prefix="", style=True):
+        text, offset = _marked(marked)
+        return ca_fast.complete(text, offset, prefix=prefix,
+                                cache_key=id(text), version=1,
+                                clangd_style=style)
+
+    def _legacy(self, marked, prefix="", style=True):
+        text, offset = _marked(marked)
+        return ca_engine.analyze(text, offset, cache_key=id(text),
+                                 cache_version=1, clangd_style=style)
+
+    def test_parse_macros_undef_and_redefine_order(self):
+        macros = ca_types.parse_macros(
+            "#define ll 1\n#undef ll\n#define ll 2\n")
+        self.assertEqual(macros["ll"].body, "2")
+        self.assertEqual(ca_types.parse_macros(
+            "#define ll long long\n#undef ll\n"), {})
+
+    def test_parse_macros_limit_yields_state_at_offset(self):
+        text = "#define W A\nW early;\n#undef W\nW late;\n"
+        before = ca_types.parse_macros(text, limit=text.index("#undef"))
+        self.assertIn("W", before)
+        after = ca_types.parse_macros(text, limit=text.index("W late"))
+        self.assertNotIn("W", after)
+
+    def test_undef_stops_macro_completion_both_engines(self):
+        marked = "#define ll long long\n#undef ll\nll y = 2;|"
+        self.assertNotIn("ll", _triggers(self._fast(marked)))
+        self.assertNotIn("ll", _triggers(self._legacy(marked)))
+
+    def test_undef_keeps_earlier_typed_declarations(self):
+        # Lowercase macro name: an undefined capitalized identifier would
+        # still type via the capitalized-class heuristic, which is a
+        # pre-existing (tolerant) parser behaviour unrelated to #undef.
+        text = ("#define vtype vector<int>\n"
+                "vtype good = 1;\n"
+                "#undef vtype\n"
+                "vtype bad = 2;\n")
+        a = ca_fast.FastEngine().analyze(text, cache_key=1, version=1)
+        names = set(sym.name for sym in a.symbols)
+        self.assertIn("good", names)
+        self.assertNotIn("bad", names)
+
+    def test_fundamental_type_macro_registers_before_undef_only(self):
+        text = ("#define ll long long\n"
+                "ll count = 1;\n"
+                "#undef ll\n"
+                "ll gone = 2;\n")
+        a = ca_fast.FastEngine().analyze(text, cache_key=1, version=1)
+        names = set(sym.name for sym in a.symbols)
+        self.assertIn("count", names)
+        self.assertNotIn("gone", names)
+
+    def test_undef_stops_member_resolution_both_engines(self):
+        marked = "#define Vec vector<int>\n#undef Vec\nvoid f(){ Vec v; v.|}"
+        self.assertNotIn("push_back", _triggers(self._fast(marked)))
+        self.assertNotIn("push_back", _triggers(self._legacy(marked)))
+
+    def test_undef_then_redefine_still_resolves_members(self):
+        marked = ("#define Vec vector<int>\n#undef Vec\n"
+                  "#define Vec std::vector<int>\nvoid f(){ Vec v; v.|}")
+        self.assertIn("push_back", _triggers(self._fast(marked)))
+
+    def test_macro_defined_after_cursor_not_offered_both_engines(self):
+        marked = "void f(){ q(); |}\n#define later_macro 42\nint z = 1;\n"
+        self.assertNotIn("later_macro", _triggers(self._fast(marked)))
+        self.assertNotIn("later_macro", _triggers(self._legacy(marked)))
+        # Positive control: a macro defined before the cursor stays offered.
+        early = "int main(){ }\n#define early_m 1\n|"
+        self.assertIn("early_m", _triggers(self._legacy(early)))
+        self.assertIn("early_m", _triggers(self._fast(early)))
+
+    def test_legacy_alias_decl_before_definition_not_registered(self):
+        text = ("void g(){ W v; }\n"
+                "#define W A\n"
+                "using A = std::vector<int>;\n"
+                "void h(){ W u; }\n")
+        env = ca_engine.build_env(text)
+        self.assertNotIn("v", env["var_types"])
+        self.assertIn("u", env["var_types"])
+
+
+class FunctionMacroCallFormTests(unittest.TestCase):
+    """True call form ``VEC(int) v;`` must instantiate like ``Vec<int>``."""
+
+    def _fast(self, marked):
+        text, offset = _marked(marked)
+        return ca_fast.complete(text, offset, cache_key=id(text), version=1)
+
+    def test_call_form_instantiation(self):
+        marked = "#define VEC(T) std::vector<T>\nvoid f(){ VEC(int) v; v.|}"
+        self.assertIn("push_back", _triggers(self._fast(marked)))
+
+    def test_call_form_nested_template_argument(self):
+        marked = ("#define VEC(T) std::vector<T>\n"
+                  "void f(){ VEC(std::map<int, int>) v; v.|}")
+        self.assertIn("at", _triggers(self._fast(marked)))
+
+    def test_call_form_arity_mismatch_creates_no_variable(self):
+        marked = ("#define VEC(T) std::vector<T>\n"
+                  "void f(){ VEC(int, int) v; v.|}")
+        self.assertNotIn("push_back", _triggers(self._fast(marked)))
+
+    def test_resolve_type_call_form(self):
+        macros = ca_types.parse_macros("#define VEC(T) std::vector<T>\n")
+        self.assertEqual(
+            ca_types.resolve_type("VEC(int)", {}, macros, False),
+            "std::vector<int>")
+        # Non-macro parenthesised spellings stay untouched.
+        self.assertEqual(
+            ca_types.resolve_type("int (*)(int)", {}, macros, False),
+            "int ()(int)")
 
 
 if __name__ == "__main__":

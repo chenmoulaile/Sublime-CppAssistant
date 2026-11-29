@@ -555,6 +555,61 @@ class LintPipelineTests(unittest.TestCase):
                 time.sleep(0.01)
         self.assertEqual(captured, [src])
 
+    def test_no_compiler_marks_basic_only_and_keeps_fast_diags(self):
+        # 无编译器时：tier 不得伪装成 compiler，状态不得伪装 ok，
+        # FastEngine 结构诊断（数组越界）必须保留。
+        src = ("int main() {\n"
+               "    int a[10];\n"
+               "    a[10] = 1;\n"
+               "    int b[10;\n"
+               "    return 0;\n"
+               "}\n")
+        view = _FakeView(src)
+        gen = self.m._lint_gen.get(view.id(), 0) + 1
+        self.m._lint_gen[view.id()] = gen
+        with mock.patch.object(self.m, "find_compiler", return_value=None), \
+                mock.patch.object(self.m, "_view_by_id", return_value=view):
+            self.m._lint_work(view.id(), src, tempfile.gettempdir(),
+                              view.file_name(), gen, ("no-compiler-test",))
+            self._drain_ui()
+        state = self.m._lint_state[view.id()]
+        self.assertEqual(state["compiler_status"], "basic_only")
+        tiers = set(d.get("tier") for d in state["compiler"])
+        self.assertEqual(tiers, {"basic"})
+        self.assertTrue(any("Unclosed bracket" in d.get("msg", "")
+                            for d in state["compiler"]))
+        self.assertTrue(any(d.get("code") == "array-bounds"
+                            for d in state["compiler"]))
+
+    def test_no_compiler_cache_hit_keeps_basic_only_status(self):
+        src = "int main() { return 0; }\n"
+        view = _FakeView(src)
+        ckey = ("no-compiler-cache",)
+        with mock.patch.object(self.m, "find_compiler", return_value=None), \
+                mock.patch.object(self.m, "_view_by_id", return_value=view):
+            for _ in range(2):
+                gen = self.m._lint_gen.get(view.id(), 0) + 1
+                self.m._lint_gen[view.id()] = gen
+                self.m._lint_work(view.id(), src, tempfile.gettempdir(),
+                                  view.file_name(), gen, ckey)
+                self._drain_ui()
+        state = self.m._lint_state[view.id()]
+        self.assertEqual(state["compiler_status"], "basic_only")
+
+    def test_no_compiler_clean_file_shows_basic_only_status(self):
+        src = "int main() { return 0; }\n"
+        view = _FakeView(src)
+        gen = self.m._lint_gen.get(view.id(), 0) + 1
+        self.m._lint_gen[view.id()] = gen
+        with mock.patch.object(self.m, "find_compiler", return_value=None), \
+                mock.patch.object(self.m, "_view_by_id", return_value=view):
+            self.m._lint_work(view.id(), src, tempfile.gettempdir(),
+                              view.file_name(), gen, ("no-compiler-clean",))
+            self._drain_ui()
+        status = view.status.get("ca_diag", "")
+        self.assertIn("basic checks only", status)
+        self.assertNotEqual(status.strip(), "")
+
 
 if __name__ == "__main__":
     unittest.main()

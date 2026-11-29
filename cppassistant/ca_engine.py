@@ -606,6 +606,35 @@ def _member_signature(kind, targs, insert):
     return sig
 
 
+def _macro_active_at(events, name, offset):
+    """True when some define interval of ``name`` covers ``offset``."""
+    for (ev_name, macro, dead_off) in events:
+        if ev_name != name:
+            continue
+        if macro.offset < offset and (dead_off is None or offset < dead_off):
+            return True
+    return False
+
+
+def _macros_snapshot(events, at):
+    """``{name: Macro}`` of the intervals active at offset ``at``."""
+    snap = {}
+    for (ev_name, macro, dead_off) in events:
+        if macro.offset < at and (dead_off is None or at < dead_off):
+            snap[ev_name] = macro
+    return snap
+
+
+def _type_uses_dead_macro(type_text, events, event_names, at):
+    """True when a macro spelled in ``type_text`` is inactive at ``at``."""
+    if not event_names:
+        return False
+    for word in re.findall(r"[A-Za-z_]\w*", type_text or ""):
+        if word in event_names and not _macro_active_at(events, word, at):
+            return True
+    return False
+
+
 def build_env(text):
     """构建类型环境：using_std、变量声明、迭代器绑定、range-for 元素类型。
 
@@ -625,6 +654,9 @@ def build_env(text):
         # 变量声明处的名字偏移，用于补全时剔除"光标之后才声明"的符号
         # （C++ 同作用域名字在使用点之后声明则此处不可见）。
         "var_positions": {},
+        # define/undef 区间：(name, Macro, dead_offset|None)。查询层按
+        # 光标位置过滤，define -> use -> #undef 窗口内的光标仍然可见。
+        "macro_events": [],
     }
     var_pos = env["var_positions"]
 
@@ -643,12 +675,21 @@ def build_env(text):
     macros = ca_types.parse_macros(text)
     env["macros"] = macros
     type_names = env["type_names"]
+    # Declaration position of every alias/type-macro name.  A declaration
+    # spelled with a name that did not exist yet is invalid C++; registering
+    # it anyway made the legacy fallback disagree with the fast engine.
+    alias_pos = {}
     for match in _USING_ALIAS_DECL_RE.finditer(text):
         aliases[match.group(1)] = _collapse_ws(match.group(2))
         type_names.add(match.group(1))
+        if match.group(1) not in alias_pos:
+            alias_pos[match.group(1)] = match.start(1)
     for match in _TYPEDEF_DECL_RE.finditer(text):
         aliases[match.group(2)] = _collapse_ws(match.group(1))
         type_names.add(match.group(2))
+        if match.group(2) not in alias_pos:
+            alias_pos[match.group(2)] = match.start(2)
+    macro_pos = dict((name, m.offset) for name, m in macros.items())
     for regex in (_STRUCT_RE, _ENUM_RE):
         for match in regex.finditer(text):
             type_names.add(match.group(1))
@@ -687,6 +728,16 @@ def build_env(text):
             name = match.group("name")
             if name in _CTRL_WORDS or name in var_types:
                 continue
+            # Position guard: the head alias/macro of the type must already
+            # be defined at the declaration site (`W v;` before `#define W`
+            # must not register v, matching the fast engine).
+            head = _HEAD_NAME_RE.match(match.group("type"))
+            if head is not None:
+                def_pos = alias_pos.get(head.group(0))
+                if def_pos is None:
+                    def_pos = macro_pos.get(head.group(0))
+                if def_pos is not None and def_pos > match.start("type"):
+                    continue
             raw_type = _collapse_ws(match.group("type"))
             if not ca_types.is_type_like(
                     raw_type, aliases, macros, env["using_std"], type_names):
@@ -898,6 +949,8 @@ _USING_ALIAS_DECL_RE = re.compile(
     r"\busing\s+([A-Za-z_]\w*)\s*=\s*([^;]+);")
 _TYPEDEF_DECL_RE = re.compile(
     r"\btypedef\s+([^;]+?)\s+([A-Za-z_]\w*)\s*;")
+# First identifier of a declaration's type text (head alias/macro name).
+_HEAD_NAME_RE = re.compile(r"[A-Za-z_]\w*")
 _ARG_RE = re.compile(
     r"^(?P<type>.*?)\s*(?P<name>[A-Za-z_]\w*)\s*(?:=\s*.*)?$", re.S)
 _WHITESPACE_RE = re.compile(r"\s+")
@@ -990,14 +1043,19 @@ def user_items(text, env=None):
         env = build_env(text)
     items = {}
 
-    def add(name, kind, annotation, annotation_en, detail):
-        items.setdefault(name, {
+    def add(name, kind, annotation, annotation_en, detail, pos=None):
+        item = {
             "kind": kind,
             "annotation": annotation,
             "annotation_en": annotation_en,
             "detail": detail,
             "detail_en": detail,
-        })
+        }
+        if pos is not None:
+            # Definition offset for visibility filtering at the cursor;
+            # consumed in analyze() and never copied into results.
+            item["_pos"] = pos
+        items.setdefault(name, item)
 
     for name, sig in env.get("param_types", {}).items():
         add(name, "v", u"参数", u"parameter", sig)
@@ -1015,17 +1073,18 @@ def user_items(text, env=None):
     for m in _ENUM_RE.finditer(text):
         name = m.group(1)
         add(name, "t", u"枚举", u"enum", u"enum " + name)
-    for m in _DEFINE_RE.finditer(text):
-        name = m.group(1)
-        add(name, "d", u"宏定义", u"macro", u"#define " + name)
+    # Macros come from env["macros"] so #undef is honoured; _DEFINE_RE
+    # would offer macros that were undefined anywhere in the file.
+    for name, macro in env.get("macros", {}).items():
+        add(name, "d", u"宏定义", u"macro", u"#define " + name, macro.offset)
     for m in _ALIAS_RE.finditer(text):
         name = m.group(1)
         end = text.find(u";", m.start())
         alias = _collapse_ws(text[m.start():end if end != -1 else m.end()])
-        add(name, "t", u"类型别名", u"type alias", alias)
+        add(name, "t", u"类型别名", u"type alias", alias, m.start(1))
     for m in _TYPEDEF_DECL_RE.finditer(text):
         alias = _collapse_ws(u"typedef %s %s" % (m.group(1), m.group(2)))
-        add(m.group(2), "t", u"类型别名", u"type alias", alias)
+        add(m.group(2), "t", u"类型别名", u"type alias", alias, m.start(2))
     return items
 
 
@@ -1226,6 +1285,11 @@ def analyze(text, offset, cache_key=None, cache_version=None,
             # 避免与 FastEngine 的声明顺序过滤保持一致（XC-new-4）。
             if it["kind"] == "v" and name in var_positions and \
                     var_positions[name] >= offset:
+                continue
+            # 宏/别名同理：定义位置在光标之后的条目不可见（与 fast
+            # 引擎的 macro.offset < offset 过滤一致）。
+            pos = it.get("_pos")
+            if pos is not None and pos >= offset:
                 continue
             priority = 0 if it["kind"] == "v" else 1
             raw_items.append((priority, name, name, it["annotation"],

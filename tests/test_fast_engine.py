@@ -541,9 +541,10 @@ class DiagnosticTests(unittest.TestCase):
         first = self.engine.basic_checks(src, cache_key=5, version=1)
         second = self.engine.basic_checks(src, cache_key=5, version=1)
         self.assertIs(first, second)
+        # Same text under a new version hits the content key: identical
+        # problems without a second lex pass (deliberate 2026-11-28 change).
         third = self.engine.basic_checks(src, cache_key=5, version=2)
-        self.assertIsNot(first, third)
-        self.assertEqual(first, third)
+        self.assertIs(first, third)
 
 
 class IncrementalTests(unittest.TestCase):
@@ -640,6 +641,198 @@ class ModuleApiTests(unittest.TestCase):
 
     def test_engine_singleton_is_stable(self):
         self.assertIs(ca_fast.engine(), ca_fast.engine())
+
+
+class MacroUndefTests(unittest.TestCase):
+    """#undef removes the macro and its symbol; earlier uses stay typed."""
+
+    def _names(self, text):
+        a = ca_fast.FastEngine().analyze(text, cache_key=1, version=1)
+        return set(sym.name for sym in a.symbols)
+
+    def test_undef_stops_macro_symbol_and_typing(self):
+        # lowercase macro name so the capitalized-class heuristic cannot
+        # re-type the post-undef declaration (pre-existing tolerance).
+        text = (u"#define wtype std::vector<int>\n"
+                u"wtype good = 1;\n"
+                u"#undef wtype\n"
+                u"wtype bad = 2;\n")
+        names = self._names(text)
+        self.assertIn("good", names)
+        self.assertNotIn("bad", names)
+
+    def test_undef_stops_member_resolution(self):
+        marked = (u"#define Vec vector<int>\n"
+                  u"#undef Vec\n"
+                  u"void f(){ Vec v; v.|}")
+        items = ca_fast.complete(marked.replace("|", ""), marked.index("|"),
+                                 cache_key=1, version=1)
+        self.assertNotIn("push_back", [d["trigger"] for d in items])
+
+    def test_undef_then_redefine_resolves_members(self):
+        marked = (u"#define Vec vector<int>\n"
+                  u"#undef Vec\n"
+                  u"#define Vec std::vector<int>\n"
+                  u"void f(){ Vec v; v.|}")
+        items = ca_fast.complete(marked.replace("|", ""), marked.index("|"),
+                                 cache_key=2, version=1)
+        self.assertIn("push_back", [d["trigger"] for d in items])
+
+    def test_macro_defined_after_cursor_not_offered(self):
+        marked = u"void f(){ q(); |}\n#define later_macro 42\nint z = 1;\n"
+        items = ca_fast.complete(marked.replace("|", ""), marked.index("|"),
+                                 cache_key=3, version=1)
+        self.assertNotIn("later_macro", [d["trigger"] for d in items])
+
+
+class AliasMapCacheTests(unittest.TestCase):
+    """The memoised alias map must keep declaration-order semantics."""
+
+    def test_macro_decl_before_using_not_registered_after_registered(self):
+        marked = (u"#define W A\n"
+                  u"void early(){ W v; }\n"
+                  u"using A = std::vector<int>;\n"
+                  u"void late(){ W u; u.|}")
+        text = marked.replace("|", "")
+        a = ca_fast.FastEngine().analyze(text, cache_key=1, version=1)
+        names = set(sym.name for sym in a.symbols)
+        self.assertNotIn("v", names)
+        self.assertIn("u", names)
+        items = ca_fast.complete(text, marked.index("|"),
+                                 cache_key=2, version=1)
+        self.assertIn("push_back", [d["trigger"] for d in items])
+
+    def test_alias_before_macro_decl_still_resolves(self):
+        marked = (u"using A = std::vector<int>;\n"
+                  u"#define W A\n"
+                  u"void f(){ W u; u.|}")
+        items = ca_fast.complete(marked.replace("|", ""), marked.index("|"),
+                                 cache_key=3, version=1)
+        self.assertIn("push_back", [d["trigger"] for d in items])
+
+
+class MacroArrayBoundsTests(unittest.TestCase):
+    def _bounds(self, src):
+        return [d for d in ca_fast.FastEngine().diagnostics(src)
+                if d["code"] == "array-bounds"]
+
+    def test_macro_size_out_of_bounds_reported(self):
+        src = (u"#define N 10\n"
+               u"int main() {\n"
+               u"    int a[N];\n"
+               u"    a[N] = 1;\n"
+               u"    return 0;\n"
+               u"}\n")
+        diags = self._bounds(src)
+        self.assertEqual(len(diags), 1)
+        self.assertIn("index 10", diags[0]["en"])
+        self.assertIn("size 10", diags[0]["en"])
+
+    def test_macro_size_in_bounds_not_reported(self):
+        src = (u"#define N 10\n"
+               u"int main() {\n"
+               u"    int a[N];\n"
+               u"    a[N - 1] = 1;\n"
+               u"    return 0;\n"
+               u"}\n")
+        self.assertEqual(self._bounds(src), [])
+
+    def test_macro_size_after_undef_not_flagged(self):
+        src = (u"#define N 10\n"
+               u"#undef N\n"
+               u"int main() {\n"
+               u"    int a[N];\n"
+               u"    a[N] = 1;\n"
+               u"    return 0;\n"
+               u"}\n")
+        self.assertEqual(self._bounds(src), [])
+
+    def test_non_numeric_macro_size_stays_exempt(self):
+        src = (u"#define N n\n"
+               u"int main() { int n = 4; int a[N]; a[N] = 1; return 0; }\n")
+        self.assertEqual(self._bounds(src), [])
+
+
+class EngineCachePolicyTests(unittest.TestCase):
+    def test_text_cache_bounded_across_revisions(self):
+        eng = ca_fast.FastEngine()
+        base = u"int a;\nint b;\n"
+        for i in range(20):
+            eng.analyze(base + u"// pad%d\n" % i, cache_key=1, version=i)
+        self.assertLessEqual(len(eng._text_cache), 2)
+
+    def test_basic_checks_content_key_skips_relex_on_same_text(self):
+        calls = []
+        orig = ca_fast._lex
+
+        def counting(*args, **kwargs):
+            calls.append(1)
+            return orig(*args, **kwargs)
+
+        text = u"int a[10];\nint main(){ a[10] = 1; }\n"
+        eng = ca_fast.FastEngine()
+        ca_fast._lex = counting
+        try:
+            p1 = eng.basic_checks(text, cache_key="a", version="v1")
+            first = len(calls)
+            p2 = eng.basic_checks(text, cache_key="a", version="v2")
+            second = len(calls)
+            # A genuinely different buffer must re-lex (no false content hit).
+            eng.basic_checks(text + u"x", cache_key="a", version="v3")
+        finally:
+            ca_fast._lex = orig
+        self.assertEqual(p1, p2)
+        self.assertEqual(second, first)
+        self.assertGreater(len(calls), second)
+
+
+class LegacyFallbackGateTests(unittest.TestCase):
+    """The legacy re-scan only runs when the fast engine has no prefix hit."""
+
+    def test_strict_prefix_hit_skips_legacy(self):
+        calls = []
+        import cppassistant.ca_fast as cf
+
+        orig = cf._legacy_engine
+
+        def counting():
+            calls.append(1)
+            return orig()
+
+        text = (u"#include <vector>\n"
+                u"using namespace std;\n"
+                u"void work(vector<int>& v) {\n"
+                u"    vector<int> values;\n"
+                u"    va|")
+        offset = text.index("|")
+        cf._legacy_engine = counting
+        try:
+            items = ca_fast.complete(text.replace("|", ""), offset,
+                                     cache_key=1, version=1)
+        finally:
+            cf._legacy_engine = orig
+        self.assertEqual(calls, [])
+        self.assertTrue(any(d["trigger"].startswith("va")
+                            for d in items))
+
+    def test_no_fast_prefix_hit_still_falls_back(self):
+        import cppassistant.ca_fast as cf
+        orig = cf._legacy_engine
+        calls = []
+
+        def counting():
+            calls.append(1)
+            return orig()
+
+        text = u"void f(){ }\nqq|"
+        offset = text.index("|")
+        cf._legacy_engine = counting
+        try:
+            ca_fast.complete(text.replace("|", ""), offset,
+                             cache_key=2, version=1)
+        finally:
+            cf._legacy_engine = orig
+        self.assertEqual(len(calls), 1)
 
 
 if __name__ == "__main__":

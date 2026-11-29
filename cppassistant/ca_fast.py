@@ -151,6 +151,7 @@ class Analysis(object):
         "comment_ranges", "line_starts", "line_states", "lex_ms", "parse_ms",
         "total_ms", "completion_cache", "text_len", "incremental",
         "reused_tokens", "auto_types", "parser_checkpoint", "macros",
+        "macro_events",
     )
 
     def __init__(self):
@@ -182,6 +183,8 @@ class Analysis(object):
         self.auto_types = None
         # Structured #define metadata used by type/member completion.
         self.macros = {}
+        # Define/undef intervals (see _Parser.macro_events).
+        self.macro_events = []
         # Prefix parser snapshot used to resume parsing after a small edit.
         self.parser_checkpoint = None
 
@@ -732,6 +735,29 @@ def _parse_int_literal(expr):
     return sign * value
 
 
+def _expand_int_macro(expr, macros, max_hops=16):
+    """Follow object-like macro bodies from a bare identifier to a literal.
+
+    ``#define N 10`` turns ``N`` into ``"10"``; chains (``#define M N``) and
+    signed bodies resolve too, cycles and non-integer bodies give ``None``.
+    Only whole-identifier expressions expand: ``N + 1`` stays unevaluated so
+    the bounds checker never guesses at arithmetic.
+    """
+    s = str(expr or "").strip()
+    seen = set()
+    for _ in range(max_hops):
+        if not s.isidentifier():
+            break
+        if s in seen:
+            return None
+        seen.add(s)
+        macro = macros.get(s) if macros else None
+        if macro is None or macro.is_function:
+            return None
+        s = (macro.body or "").strip()
+    return s if _ARRAY_INDEX_RE.match(s) else None
+
+
 
 def _array_symbol_at(parser, token_idx, name, use_offset):
     """Resolve ``name`` to the nearest visible array declaration.
@@ -900,9 +926,14 @@ def _array_bounds_diags(text, tokens, parser):
             index_expr = "".join(
                 text[tokens[k].start:tokens[k].end]
                 for k in range(open_idx + 1, close_idx)).strip()
+            # A bare macro identifier expands to its integer body so
+            # ``a[N]`` is checked the same way as ``a[10]``.
+            index_src = _expand_int_macro(index_expr, parser.macros)
+            if index_src is None:
+                index_src = index_expr
             if size is not None and size >= 0 and \
-                    _ARRAY_INDEX_RE.match(index_expr):
-                index_val = _parse_int_literal(index_expr)
+                    _ARRAY_INDEX_RE.match(index_src):
+                index_val = _parse_int_literal(index_src)
                 if index_val is not None and \
                         (index_val < 0 or index_val >= size) and \
                         not (address_of and index_val == size):
@@ -1039,6 +1070,14 @@ class _Parser(object):
         # 的原型不能因参数无类型词而被当成函数风格初始化。
         self.macro_names = set()
         self.macros = {}
+        # Define/undef intervals in file order: (name, Macro, dead_offset).
+        # Query-time views (completion, member lookup) filter these by
+        # cursor offset so a define -> use -> #undef window stays live.
+        self.macro_events = []
+        # Memoised alias map (name -> alias type).  Only ``alias``-kind
+        # symbols change its result, so it is invalidated there instead of
+        # being rebuilt per declaration.
+        self._alias_cache = None
         self.includes = []
         self.using_std = False
         self.diags = []
@@ -1053,12 +1092,15 @@ class _Parser(object):
         return self.text[tok.start:tok.end]
 
     def _alias_map(self):
+        if self._alias_cache is not None:
+            return self._alias_cache
         out = {}
         for name, symbols in self.by_name.items():
             for sym in reversed(symbols):
                 if sym.kind == "alias":
                     out[name] = sym.type
                     break
+        self._alias_cache = out
         return out
 
     def _tok(self, idx):
@@ -1117,6 +1159,17 @@ class _Parser(object):
         parts.append((part_start, end))
         return parts
 
+    def _inside_brackets(self, k, lo, hi):
+        """True when token ``k`` sits inside a matched bracket pair."""
+        j = k - 1
+        while j >= lo:
+            if self._text(j) in "([{":
+                close = self.match.get(j)
+                if close is not None and k < close < hi:
+                    return True
+            j -= 1
+        return False
+
     def _find_angle_close(self, open_idx, end):
         depth = 0
         for i in range(open_idx, end):
@@ -1160,9 +1213,27 @@ class _Parser(object):
         scope.add(sym)
         self.symbols.append(sym)
         self.by_name.setdefault(name, []).append(sym)
+        if kind == "alias":
+            # A new alias can change what earlier macro-typed declarations
+            # resolve to, so the memoised map must be rebuilt.
+            self._alias_cache = None
         if kind in ("type", "enum") and target_scope is not None:
             self.type_scopes[name] = target_scope
         return sym
+
+    def _active_macro(self, name, at):
+        """The macro ``name`` as of text offset ``at`` (sequential view).
+
+        ``#undef`` marks the definition dead from its offset on, so
+        declarations parsed after it no longer see the macro while uses
+        before it keep their resolved types.
+        """
+        macro = self.macros.get(name)
+        if macro is None:
+            return None
+        if macro.undefined_at is not None and at >= macro.undefined_at:
+            return None
+        return macro
 
     # -- main build --------------------------------------------------------
 
@@ -1221,6 +1292,7 @@ class _Parser(object):
             "type_names": set(self.type_names),
             "macro_names": set(self.macro_names),
             "macros": dict(self.macros),
+            "macro_events": list(self.macro_events),
             "includes": list(self.includes),
             "using_std": self.using_std,
             # Diagnostic objects are immutable once created; copying the
@@ -1257,6 +1329,8 @@ class _Parser(object):
         p.type_names = cp["type_names"]
         p.macro_names = cp["macro_names"]
         p.macros = cp["macros"]
+        p.macro_events = cp["macro_events"]
+        p._alias_cache = None
         p.includes = cp["includes"]
         p.using_std = cp["using_std"]
         p.diags = cp["diags"]
@@ -1937,21 +2011,43 @@ class _Parser(object):
                 first in self.type_names or first in ("struct", "class",
                                                      "enum", "union"):
             pass
-        elif first in self.macros:
+        elif self._active_macro(first, first_tok.start) is not None:
             # Macros are types only when their replacement expands to a
             # known/user type.  Function-like macros need the concrete
             # template arguments from this declaration before they can be
             # classified; numeric/statement macros must not create variables.
+            macro = self._active_macro(first, first_tok.start)
             candidate_end = type_start + 1
+            call_form = False
             if candidate_end < end and self._text(candidate_end) == "<":
                 close = self._find_angle_close(candidate_end, end)
                 if close > 0:
                     candidate_end = close + 1
+            elif candidate_end < end and macro.is_function and \
+                    self._text(candidate_end) == "(":
+                # True call form: ``VEC(int) v;`` -- extend the candidate to
+                # the balanced closing paren so resolve_type can instantiate.
+                close = self.match.get(candidate_end)
+                if close is not None and close < end:
+                    candidate_end = close + 1
+                    call_form = True
             candidate = " ".join(texts[type_start - start:candidate_end - start])
             if not ca_types.is_type_like(
                     candidate, self._alias_map(), self.macros, self.using_std,
                     self.type_names):
                 return
+            if call_form:
+                # A bare call statement ``V(n);`` is an expression, not a
+                # declaration: without a declarator after the parens no
+                # variable may be created (the old pre-call-form behaviour).
+                has_declarator = False
+                for k in range(candidate_end, end):
+                    if self.tokens[k].kind == "id" and \
+                            self._text(k) not in KEYWORDS:
+                        has_declarator = True
+                        break
+                if not has_declarator:
+                    return
         elif first_tok.kind == "id" and first[:1].isupper():
             pass
         else:
@@ -1960,7 +2056,12 @@ class _Parser(object):
         if type_start + 1 < end:
             second = self._text(type_start + 1)
             if first_tok.kind == "id" and second in ("=", "(", "[", ",", ";"):
-                return
+                # A function-like macro's own argument list belongs to the
+                # type: `VEC(int) v;` legitimately starts with '('.
+                active = self._active_macro(first, first_tok.start)
+                if not (second == "(" and active is not None and
+                        active.is_function):
+                    return
 
         base_type = " ".join(texts[:type_start - start + 1])
 
@@ -1983,6 +2084,7 @@ class _Parser(object):
                                 tok.line, tok.col, False)
                     return
 
+        fn_macro = self._active_macro(first, first_tok.start)
         for (a, b) in self._split_top_level(type_start, end, (",",)):
             seg_start = a
             # Cut an initializer.
@@ -2007,9 +2109,14 @@ class _Parser(object):
                 for k in range(seg_start, cut):
                     if self._text(k) == "(" and \
                             self._top_level_at(seg_start, k):
-                        if not (k + 1 < cut and self._text(k + 1) == "*"):
-                            cut = k
-                            break
+                        if k + 1 < cut and self._text(k + 1) == "*":
+                            continue
+                        if k == type_start + 1 and fn_macro is not None and \
+                                fn_macro.is_function:
+                            # The type macro's own argument list.
+                            continue
+                        cut = k
+                        break
                 for k in range(cut - 1, seg_start - 1, -1):
                     tok = self.tokens[k]
                     if tok.kind != "id":
@@ -2017,6 +2124,10 @@ class _Parser(object):
                     word = self._text(k)
                     if word in self.type_names or word in KNOWN_TYPES or \
                             word in KEYWORDS:
+                        continue
+                    if self._inside_brackets(k, seg_start, cut):
+                        # Array dimension identifier: in `int a[N]` the name
+                        # is `a`, not the size `N`.
                         continue
                     name_idx = k
                     break
@@ -2045,6 +2156,10 @@ class _Parser(object):
                         self._text(k)
                         for k in range(bracket_pos + 1, close_bracket)).strip()
                     size_val = _parse_int_literal(size_expr)
+                    if size_val is None:
+                        expanded = _expand_int_macro(size_expr, self.macros)
+                        if expanded is not None:
+                            size_val = _parse_int_literal(expanded)
                     if size_val is not None and size_val < 0:
                         size_val = None
                     sizes.append(size_val)
@@ -2175,9 +2290,32 @@ class _Parser(object):
                 macro.col = tok.col
             self.macro_names.add(name)
             self.macros[name] = macro
+            # A redefinition closes the previous interval of the same name.
+            for i in range(len(self.macro_events) - 1, -1, -1):
+                ev = self.macro_events[i]
+                if ev[0] == name and ev[2] is None:
+                    self.macro_events[i] = (name, ev[1], tok.start)
+                    break
+            self.macro_events.append((name, macro, None))
             self._add_symbol(self.global_scope, name, "macro",
                              macro.body or "macro", macro.definition(),
                              tok.start, tok.start, tok.line, tok.col, True)
+            return
+        m = re.match(r"undef\s+([A-Za-z_]\w*)", body)
+        if m:
+            name = m.group(1)
+            # Not a physical delete: #undef ends the active interval but
+            # definitions and uses before it stay valid (C semantics), so
+            # query-time views filter by cursor offset instead.
+            macro = self.macros.get(name)
+            if macro is not None and macro.undefined_at is None:
+                macro.undefined_at = tok.start
+            for i in range(len(self.macro_events) - 1, -1, -1):
+                ev = self.macro_events[i]
+                if ev[0] == name and ev[2] is None:
+                    self.macro_events[i] = (name, ev[1], tok.start)
+                    break
+            self.macro_names.discard(name)
             return
         m = re.match(r"(if|ifdef|ifndef)\b", body)
         if m:
@@ -2484,6 +2622,26 @@ def _decl_pattern(name):
     return pattern
 
 
+# The same-text fast path needs at most the current and the previous
+# revision; one full Analysis per keystroke revision was ~8.4MB @100KB.
+_TEXT_CACHE_LIMIT = 2
+
+
+def _macro_interval_active(events, name, offset):
+    """True when some define interval of ``name`` covers ``offset``.
+
+    ``events`` are ``(name, Macro, dead_offset|None)`` intervals in file
+    order; later intervals win, mirroring C preprocessor state.
+    """
+    for (ev_name, ev_macro, dead_off) in events:
+        if ev_name != name:
+            continue
+        if ev_macro.offset < offset and (dead_off is None or
+                                         offset < dead_off):
+            return True
+    return False
+
+
 class FastEngine(object):
     """Incremental, zero-dependency C++ indexer."""
 
@@ -2500,6 +2658,9 @@ class FastEngine(object):
         self._text_order = []
         self._check_cache = {}
         self._check_order = []
+        # Content-keyed instant-check results: same text under a new
+        # version/cache_key must not re-lex (every keystroke bumps version).
+        self._check_text_cache = {}
         self.stats = {
             "analyses": 0,
             "incremental": 0,
@@ -2520,6 +2681,7 @@ class FastEngine(object):
         self._text_order = []
         self._check_cache.clear()
         self._check_order = []
+        self._check_text_cache.clear()
 
     def cache_size(self):
         """Number of cached buffer revisions (for status output/tests)."""
@@ -2545,7 +2707,10 @@ class FastEngine(object):
                 pass
         self._text_cache[sig] = analysis
         self._text_order.append(sig)
-        while len(self._text_order) > self.cache_limit:
+        # The text cache only serves the "same buffer, other entry point"
+        # fast path; keeping one full Analysis per keystroke revision made
+        # memory grow linearly with typing (8.44MB per 100KB analysis).
+        while len(self._text_order) > _TEXT_CACHE_LIMIT:
             old = self._text_order.pop(0)
             self._text_cache.pop(old, None)
 
@@ -2618,6 +2783,7 @@ class FastEngine(object):
         a.includes = parser.includes
         a.using_std = parser.using_std
         a.macros = parser.macros
+        a.macro_events = parser.macro_events
         a.token_scope = parser.token_scope
         a.parser_checkpoint = parser.checkpoint
         a.lex_ms = (t1 - t0) * 1000.0
@@ -2726,6 +2892,7 @@ class FastEngine(object):
         a.includes = parser.includes
         a.using_std = parser.using_std
         a.macros = parser.macros
+        a.macro_events = parser.macro_events
         a.token_scope = parser.token_scope
         a.parser_checkpoint = parser.checkpoint
         a.incremental = True
@@ -2785,13 +2952,25 @@ class FastEngine(object):
                                               clangd_style)
         else:
             items = self._visible_items(a, offset, prefix, clangd_style)
-            legacy = self._legacy_complete(text, offset, prefix, cache_key,
-                                           version, clangd_style)
-            seen = set(d.get("trigger") for d in items)
-            for d in legacy:
-                if d.get("trigger") not in seen:
-                    items.append(d)
-                    seen.add(d.get("trigger"))
+            # The legacy fallback re-scans the whole buffer (env rebuild +
+            # O(N) scans) on every keystroke.  When the fast engine already
+            # produced a strict prefix hit, its result is authoritative and
+            # the fallback is skipped; keywords and the static STL table are
+            # supplemented locally so the candidate surface stays intact.
+            strict_hit = any(
+                _score(d.get("trigger") or "", prefix) <= 2
+                for d in items)
+            if not strict_hit:
+                legacy = self._legacy_complete(text, offset, prefix,
+                                               cache_key, version,
+                                               clangd_style)
+                seen = set(d.get("trigger") for d in items)
+                for d in legacy:
+                    if d.get("trigger") not in seen:
+                        items.append(d)
+                        seen.add(d.get("trigger"))
+            else:
+                self._static_supplement(a, items, prefix)
 
         items = self._apply_auto_types(a, items)
         items = self._finish_items(items, prefix, clangd_style,
@@ -2802,6 +2981,48 @@ class FastEngine(object):
                 a.completion_cache.pop(k, None)
         self.stats["completions"] += 1
         return items
+
+    def _static_supplement(self, a, items, prefix):
+        """Keywords + STL candidates without the legacy full re-scan.
+
+        When the strict-hit gate skips ``ca_engine.analyze``, its cheap
+        layers (keyword table, static STL/constant table) would vanish from
+        the popup; both are pure lookups, so they are added here directly.
+        User symbols are already covered by ``_visible_items``.
+        """
+        legacy = _legacy_engine()
+        if legacy is None:
+            return
+        seen = set(d.get("trigger") for d in items)
+        for kw in getattr(legacy, "KEYWORDS", ()):
+            if kw in seen or _score(kw, prefix) > 2:
+                continue
+            seen.add(kw)
+            items.append({
+                "trigger": kw, "insert": kw,
+                "annotation": u"关键字", "annotation_en": "keyword",
+                "kind": "k", "detail": kw, "detail_en": kw,
+            })
+        using_std = a.using_std
+        en_detail = getattr(legacy, "en_detail", None)
+        for it in getattr(legacy, "STD_ITEMS_ALL", ()):
+            trigger = it["trigger"]
+            if trigger in seen or _score(trigger, prefix) > 2:
+                continue
+            insert = it["insert"]
+            detail_en = trigger
+            if it.get("want_std") and not using_std:
+                insert = "std::" + insert
+                detail_en = "std::" + trigger
+            seen.add(trigger)
+            items.append({
+                "trigger": trigger, "insert": insert,
+                "annotation": it["annotation"],
+                "annotation_en": (en_detail(it["insert"]) or "")
+                if en_detail else "",
+                "kind": it["kind"], "detail": trigger,
+                "detail_en": detail_en,
+            })
 
     def _legacy_complete(self, text, offset, prefix, cache_key, version,
                          clangd_style):
@@ -2898,6 +3119,11 @@ class FastEngine(object):
                 # 前向声明：光标之后才出现的名字此时还不可用。
                 if sym.name_offset >= offset:
                     continue
+                if sym.kind == "macro" and not _macro_interval_active(
+                        a.macro_events, sym.name, offset):
+                    # #undef 已在该光标前终止定义：宏名不再可见，而
+                    # define -> use -> #undef 窗口内的光标仍然可见。
+                    continue
                 seen.add(sym.name)
                 items.append(self._candidate(sym, offset))
             scope = scope.parent
@@ -2933,9 +3159,14 @@ class FastEngine(object):
                         aliases[candidate.name] = candidate.type
                     elif candidate.kind in ("type", "template type"):
                         known_types.add(candidate.name)
-                for name, macro in a.macros.items():
-                    if macro.offset < offset:
-                        macros[name] = macro
+                for (ev_name, ev_macro, dead_off) in a.macro_events:
+                    # Interval view: the define must precede the cursor and
+                    # not have been #undef'd before it.
+                    if ev_macro.offset >= offset:
+                        continue
+                    if dead_off is not None and offset >= dead_off:
+                        continue
+                    macros[ev_name] = ev_macro
                 # One resolver handles language aliases, object-like macros,
                 # function-like macro instantiation and nested alias chains.
                 resolved = ca_types.resolve_type(
@@ -3387,6 +3618,12 @@ class FastEngine(object):
         brackets, literals/comments, full-width punctuation, and malformed
         preprocessor directives.
         """
+        # Content key first: callers pass versions that change on every
+        # edit, but re-checking a byte-identical buffer must not re-lex it.
+        sig = self._text_sig(text)
+        hit = self._check_text_cache.get(sig)
+        if hit is not None and (hit[0] is text or hit[0] == text):
+            return hit[1]
         if cache_key is not None:
             hit = self._check_cache.get(cache_key)
             if hit is not None and hit[0] == version and \
@@ -3416,6 +3653,9 @@ class FastEngine(object):
                 self._check_cache.pop(old, None)
         self.stats["checks"] += 1
         self.stats["last_check_ms"] = (time.perf_counter() - t0) * 1000.0
+        self._check_text_cache[sig] = (text, problems)
+        while len(self._check_text_cache) > 4:
+            self._check_text_cache.pop(next(iter(self._check_text_cache)))
         return problems
 
 

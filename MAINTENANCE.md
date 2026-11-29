@@ -16,6 +16,8 @@
 | 任意 `python -m TOOL` 检查 | `python .../tools/review.py --check TOOL` |
 | 列出被检查文件 | `python .../tools/review.py --list` |
 | 检查其他目录（如备份副本） | `python .../tools/review.py --root PATH` |
+| 无引擎性能基准（5 场景，中位数+真实条目数，guard 失败退出码 2） | `python .../tools/bench_no_engine.py [--repeat N]` |
+| 无引擎基准 JSON 输出（stdout 仅 JSON；说明在 stderr） | `python .../tools/bench_no_engine.py --json` |
 
 默认（无参数）按顺序执行两道必跑检查：
 
@@ -60,9 +62,10 @@
    - transient 成员表达式抑制只作用于光标停留处，不吞其它诊断。
    - 验证：`tests/test_lint_pipeline.py` + 全量套件。
 2. **宏与类型别名**
-   - 宏结构与别名识别在 `cppassistant/ca_types.py`（`Macro`、`_MACRO_RE`），补全集成在 `ca_engine.py` / `ca_fast.py`。
-   - 检查点：对象宏作为类型别名展开、函数宏实例化与嵌套模板参数、别名链/环终止、宏名本身仍是候选、非类型宏不产生容器成员。
-   - 验证：`tests/test_macro_completion.py`（16 例）+ 全量套件。
+   - 宏结构与别名识别在 `cppassistant/ca_types.py`（`Macro`、`_MACRO_RE`、`_UNDEF_RE`），补全集成在 `ca_engine.py` / `ca_fast.py`。
+   - 检查点：对象宏作为类型别名展开、函数宏实例化与嵌套模板参数（`Vec<int>` 尖括号形式与 `VEC(int)` 调用形式都支持）、别名链/环终止、宏名本身仍是候选、非类型宏不产生容器成员。
+   - `#undef` 语义：`ca_types.parse_macros` 按行序处理 undef（undef 后再 define 取新值）；`ca_fast._parse_pp` 的 undef 分支删宏与对应 `macro` 符号；`ca_engine` 侧宏条目按定义位置过滤（光标后定义的宏不可见）。已知限制：`#if 0` 禁用分支内的 `#define`/代码不做条件求值，禁用块内诊断可能假阳性（词法级最小实现，按现状记录，不作为缺陷修复目标）。
+   - 验证：`tests/test_macro_completion.py` + `tests/test_fast_engine.py`（undef/位置/调用形式用例）+ 全量套件。
 3. **补全缓存**
    - clangd 异步缓存键必须含 `(buffer_id, change_count, offset, cxx_standard, clangd_style)`（`CppAssistant.py:1369` 附近）——改 C++ 标准或补全风格后旧键不得命中。
    - 设置签名 `_clangd_settings_sig`（`CppAssistant.py:515`）变化必须重启 clangd 并清 `async_cache` / `hover_cache`（`_stop_clangd_client`）。

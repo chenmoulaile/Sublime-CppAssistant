@@ -2045,10 +2045,28 @@ def _lint_work(view_id, src, workdir, fname, gen, ckey):
     """
     compiler = find_compiler()
     if compiler is None:
-        # 无编译器：退化为纯 Python 基础检查，同样享受缓存
-        diags = _basic_diags(ca_engine.basic_checks(src))
-        for d in diags:
-            d["tier"] = "compiler"
+        # 无编译器：退化为纯 Python 检查。tier 保留 basic，渲染层的
+        # [instant] 标签因此如实；状态标 basic_only，绝不伪装成编译器
+        # ok。FastEngine 的结构诊断（数组越界等）也一并保留。
+        if _s("enable_fast_engine", True):
+            try:
+                problems = ca_fast.basic_checks(
+                    src, cache_key=("basic", view_id),
+                    version=_source_hash(src))
+                diags = _basic_diags(problems)
+            except Exception as e:
+                _log_error("no-compiler basic check", e)
+                diags = _basic_diags(ca_engine.basic_checks(src))
+            try:
+                diags = _merge_fast_diags(
+                    diags,
+                    ca_fast.diagnostics(
+                        src, cache_key=("fastdiag", view_id),
+                        version=_source_hash(src)))
+            except Exception as e:
+                _log_error("no-compiler structural check", e)
+        else:
+            diags = _basic_diags(ca_engine.basic_checks(src))
 
         def done_nc():
             if gen != _lint_gen.get(view_id):
@@ -2057,8 +2075,8 @@ def _lint_work(view_id, src, workdir, fname, gen, ckey):
             st["compiler"] = diags
             st["compiler_src_hash"] = _source_hash(src)
             st["compiler_stale"] = False
-            st["compiler_status"] = "ok"
-            _LINT_CACHE[view_id] = (ckey, diags)
+            st["compiler_status"] = "basic_only"
+            _LINT_CACHE[view_id] = (ckey, diags, "basic_only")
             render_diagnostics(view_id)
 
         sublime.set_timeout(done_nc, 0)
@@ -2142,7 +2160,7 @@ def _lint_work(view_id, src, workdir, fname, gen, ckey):
         st["compiler_src_hash"] = _source_hash(src)
         st["compiler_stale"] = False
         st["compiler_status"] = "ok"
-        _LINT_CACHE[view_id] = (ckey, diags)
+        _LINT_CACHE[view_id] = (ckey, diags, "ok")
         render_diagnostics(view_id)
 
     sublime.set_timeout(done, 0)
@@ -2170,7 +2188,7 @@ def _lint_work_libclang(view_id, src, workdir, fname, gen, ckey):
         st["compiler_src_hash"] = _source_hash(src)
         st["compiler_stale"] = False
         st["compiler_status"] = "ok"
-        _LINT_CACHE[view_id] = (ckey, diags)
+        _LINT_CACHE[view_id] = (ckey, diags, "ok")
         render_diagnostics(view_id)
 
     sublime.set_timeout(done, 0)
@@ -2363,11 +2381,12 @@ def run_lint(view):
         except Exception:
             pass
     if cached and cached[0] == ckey:
-        # 文本与设置都没变：直接复用上次结果，零延迟
+        # 文本与设置都没变：直接复用上次结果，零延迟。状态随缓存条目
+        # 保留（无编译器时是 basic_only，不能伪装成编译器 ok）。
         st["compiler"] = cached[1]
         st["compiler_src_hash"] = ckey[0]
         st["compiler_stale"] = False
-        st["compiler_status"] = "ok"
+        st["compiler_status"] = cached[2] if len(cached) > 2 else "ok"
         render_diagnostics(vid)
         return
     st["compiler_stale"] = True
@@ -2417,6 +2436,9 @@ _STATUS_PENDING = {"en": u"lint pending; showing last results",
 _STATUS_TIMEOUT = {"en": u"lint timed out or failed; results incomplete",
                    "zh": u"完整检查超时或失败；结果不完整",
                    "both": u"lint timed out or failed; results incomplete / 检查未完成"}
+_STATUS_BASIC_ONLY = {"en": u"no compiler: basic checks only",
+                      "zh": u"未检测到编译器：仅基础检查",
+                      "both": u"no compiler: basic checks only / 未检测到编译器"}
 _SEV_TAG = {"en": {True: u"[error]", False: u"[warning]"},
             "zh": {True: u"[错误]", False: u"[警告]"},
             "both": {True: u"[error / 错误]", False: u"[warning / 警告]"}}
@@ -2570,6 +2592,12 @@ def render_diagnostics(view_id):
 
     if st.get("compiler_status") == "timeout":
         status = _STATUS_TIMEOUT[lang]
+        if n_err or n_warn:
+            status += u" — " + (_STATUS_COUNT[lang] % (n_err, n_warn))
+        view.set_status("ca_diag", status)
+    elif st.get("compiler_status") == "basic_only":
+        # 无编译器：状态栏始终如实标注，干净文件也不再静默为空。
+        status = _STATUS_BASIC_ONLY[lang]
         if n_err or n_warn:
             status += u" — " + (_STATUS_COUNT[lang] % (n_err, n_warn))
         view.set_status("ca_diag", status)
