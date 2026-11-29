@@ -227,10 +227,21 @@ def container_type_args(type_text):
 
 
 def _substitute(body, mapping):
-    result = body
-    for name, value in mapping.items():
-        result = re.sub(r"\b" + re.escape(name) + r"\b", value, result)
-    return result
+    """Replace every parameter occurrence in one scan of ``body``.
+
+    C preprocessor semantics: each parameter is replaced by the argument
+    text captured *before* substitution starts, and the inserted text is
+    never rescanned by the other parameters' replacements.  The old
+    per-parameter passes rewrote an argument that spelled another
+    parameter's name (``#define Map(K,V) std::map<K,V>`` called as
+    ``Map<V, int>`` collapsed to ``std::map<int, int>``).
+    """
+    if not mapping:
+        return body
+    pattern = re.compile(
+        r"\b(?:" + "|".join(re.escape(name) for name in sorted(
+            mapping, key=len, reverse=True)) + r")\b")
+    return pattern.sub(lambda m: mapping[m.group(0)], body)
 
 
 def _split_call_args(text):

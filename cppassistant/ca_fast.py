@@ -735,13 +735,19 @@ def _parse_int_literal(expr):
     return sign * value
 
 
-def _expand_int_macro(expr, macros, max_hops=16):
+def _expand_int_macro(expr, macros, max_hops=16, active=None):
     """Follow object-like macro bodies from a bare identifier to a literal.
 
     ``#define N 10`` turns ``N`` into ``"10"``; chains (``#define M N``) and
     signed bodies resolve too, cycles and non-integer bodies give ``None``.
     Only whole-identifier expressions expand: ``N + 1`` stays unevaluated so
     the bounds checker never guesses at arithmetic.
+
+    ``active`` optionally replaces the plain dict lookup with a liveness
+    filter: it receives each identifier along the chain and returns the
+    macro still in scope there, or ``None``.  A hop through a dead macro
+    (``#define M N`` then ``#undef N``) stops the walk, matching how the
+    preprocessor leaves ``N`` unexpanded after its ``#undef``.
     """
     s = str(expr or "").strip()
     seen = set()
@@ -751,7 +757,10 @@ def _expand_int_macro(expr, macros, max_hops=16):
         if s in seen:
             return None
         seen.add(s)
-        macro = macros.get(s) if macros else None
+        if active is not None:
+            macro = active(s)
+        else:
+            macro = macros.get(s) if macros else None
         if macro is None or macro.is_function:
             return None
         s = (macro.body or "").strip()
@@ -863,6 +872,10 @@ def _array_bounds_diags(text, tokens, parser):
     """Check for constant-index out-of-bounds array access."""
     diags = []
     decl_brackets = getattr(parser, "array_decl_brackets", None) or ()
+    # Macro-as-size lookups honour ``#undef`` region liveness: the parser's
+    # ``_active_macro`` only yields definitions written before the use
+    # offset and not ended by an earlier ``#undef``.
+    active_macro = getattr(parser, "_active_macro", None)
     match_dict = parser.match
     handled = set()
     uneval = _unevaluated_brackets(tokens, text)
@@ -927,8 +940,12 @@ def _array_bounds_diags(text, tokens, parser):
                 text[tokens[k].start:tokens[k].end]
                 for k in range(open_idx + 1, close_idx)).strip()
             # A bare macro identifier expands to its integer body so
-            # ``a[N]`` is checked the same way as ``a[10]``.
-            index_src = _expand_int_macro(index_expr, parser.macros)
+            # ``a[N]`` is checked the same way as ``a[10]`` — but only
+            # through a definition active at this subscript's offset.
+            index_src = _expand_int_macro(
+                index_expr, parser.macros,
+                active=(lambda name: active_macro(name, bracket_tok.start))
+                if active_macro is not None else None)
             if index_src is None:
                 index_src = index_expr
             if size is not None and size >= 0 and \
@@ -1048,6 +1065,19 @@ def _clone_symbol(sym, memo):
     return new
 
 
+def _clone_macro(macro):
+    """Independent copy of a ``Macro`` for checkpoint snapshots.
+
+    The live parser mutates ``#undef`` bookkeeping in place
+    (``undefined_at``), so a snapshot sharing the object would silently
+    adopt the *continuing* parse's undef offsets -- a dead zone from the
+    previous text revision resurrected into the resumed one.
+    """
+    return ca_types.Macro(macro.name, macro.params, macro.body,
+                          macro.is_function, macro.offset, macro.line,
+                          macro.col, macro.undefined_at)
+
+
 class _Parser(object):
     """Tolerant structural parser over the FastEngine token stream."""
 
@@ -1094,13 +1124,22 @@ class _Parser(object):
     def _alias_map(self):
         if self._alias_cache is not None:
             return self._alias_cache
+        out = self._build_alias_map()
+        self._alias_cache = out
+        return out
+
+    def _build_alias_map(self):
+        """One ``by_name`` pass collecting each name's latest alias type.
+
+        Split from ``_alias_map`` so regression tests can count actual
+        rebuilds deterministically instead of inferring them from timings.
+        """
         out = {}
         for name, symbols in self.by_name.items():
             for sym in reversed(symbols):
                 if sym.kind == "alias":
                     out[name] = sym.type
                     break
-        self._alias_cache = out
         return out
 
     def _tok(self, idx):
@@ -1222,18 +1261,24 @@ class _Parser(object):
         return sym
 
     def _active_macro(self, name, at):
-        """The macro ``name`` as of text offset ``at`` (sequential view).
+        """The macro ``name`` whose definition interval covers ``at``.
 
-        ``#undef`` marks the definition dead from its offset on, so
-        declarations parsed after it no longer see the macro while uses
-        before it keep their resolved types.
+        ``macro_events`` records every definition as a half-open interval
+        ``[define_offset, closing_offset)``; the closing offset is the
+        ``#undef`` or redefinition that ended it, ``None`` while still
+        open.  ``self.macros`` only keeps the file's *last* definition, so
+        a use inside an earlier window (``#define N 10`` / ``a[N]`` /
+        ``#undef N`` / ``#define N 20`` / ``b[N]``) must resolve against
+        the definition live at its own offset, not against the surviving
+        dict entry.
         """
-        macro = self.macros.get(name)
-        if macro is None:
-            return None
-        if macro.undefined_at is not None and at >= macro.undefined_at:
-            return None
-        return macro
+        for (ev_name, ev_macro, dead_off) in self.macro_events:
+            if ev_name != name:
+                continue
+            if ev_macro.offset <= at and (dead_off is None or
+                                          at < dead_off):
+                return ev_macro
+        return None
 
     # -- main build --------------------------------------------------------
 
@@ -1279,6 +1324,25 @@ class _Parser(object):
         new_token_scope = [
             _clone_scope(s, memo) if s is not None else None
             for s in self.token_scope[:index]]
+        # Macros are cloned too: the continuing parse mutates
+        # ``undefined_at`` in place when it replays an ``#undef``, and a
+        # shared object would smuggle that dead-zone offset into any later
+        # resume of this snapshot.  Events must reference the same clones
+        # so the interval history and the dict stay one consistent world.
+        macro_clones = {}
+
+        def _macro_clone(m):
+            clone = macro_clones.get(id(m))
+            if clone is None:
+                clone = _clone_macro(m)
+                macro_clones[id(m)] = clone
+            return clone
+
+        new_macros = dict((n, _macro_clone(m))
+                          for n, m in self.macros.items())
+        new_macro_events = [
+            (ev_name, _macro_clone(ev_macro), dead_off)
+            for (ev_name, ev_macro, dead_off) in self.macro_events]
         self.checkpoint = {
             "index": index,
             "stack": new_stack,
@@ -1291,8 +1355,8 @@ class _Parser(object):
             "type_scopes": new_type_scopes,
             "type_names": set(self.type_names),
             "macro_names": set(self.macro_names),
-            "macros": dict(self.macros),
-            "macro_events": list(self.macro_events),
+            "macros": new_macros,
+            "macro_events": new_macro_events,
             "includes": list(self.includes),
             "using_std": self.using_std,
             # Diagnostic objects are immutable once created; copying the
@@ -2157,7 +2221,14 @@ class _Parser(object):
                         for k in range(bracket_pos + 1, close_bracket)).strip()
                     size_val = _parse_int_literal(size_expr)
                     if size_val is None:
-                        expanded = _expand_int_macro(size_expr, self.macros)
+                        # A macro size counts only while its definition is
+                        # still active at this bracket (``#undef`` ends it
+                        # even though the dict keeps the entry).
+                        size_at = self.tokens[bracket_pos].start
+                        expanded = _expand_int_macro(
+                            size_expr, self.macros,
+                            active=lambda name, at=size_at:
+                                self._active_macro(name, at))
                         if expanded is not None:
                             size_val = _parse_int_literal(expanded)
                     if size_val is not None and size_val < 0:
@@ -2988,13 +3059,21 @@ class FastEngine(object):
         When the strict-hit gate skips ``ca_engine.analyze``, its cheap
         layers (keyword table, static STL/constant table) would vanish from
         the popup; both are pure lookups, so they are added here directly.
-        User symbols are already covered by ``_visible_items``.
+        The tables are module-level data in the pure-data module
+        ``ca_stdlib_data`` (``ca_engine`` only re-exports them), so they are
+        read from there -- never through ``_legacy_engine()``, which the
+        strict-hit path must not touch at all.  User symbols are already
+        covered by ``_visible_items``.
         """
-        legacy = _legacy_engine()
-        if legacy is None:
-            return
+        try:
+            from . import ca_stdlib_data as data
+        except Exception:
+            try:
+                import ca_stdlib_data as data
+            except Exception:
+                return
         seen = set(d.get("trigger") for d in items)
-        for kw in getattr(legacy, "KEYWORDS", ()):
+        for kw in data.KEYWORDS:
             if kw in seen or _score(kw, prefix) > 2:
                 continue
             seen.add(kw)
@@ -3004,8 +3083,8 @@ class FastEngine(object):
                 "kind": "k", "detail": kw, "detail_en": kw,
             })
         using_std = a.using_std
-        en_detail = getattr(legacy, "en_detail", None)
-        for it in getattr(legacy, "STD_ITEMS_ALL", ()):
+        en_detail = data.en_detail
+        for it in data.STD_ITEMS_ALL:
             trigger = it["trigger"]
             if trigger in seen or _score(trigger, prefix) > 2:
                 continue

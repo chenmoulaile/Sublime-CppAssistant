@@ -686,7 +686,37 @@ class MacroUndefTests(unittest.TestCase):
 
 
 class AliasMapCacheTests(unittest.TestCase):
-    """The memoised alias map must keep declaration-order semantics."""
+    """One alias map per parse, rebuilt exactly when the parser state moves.
+
+    ``_alias_map`` memoises its ``by_name`` walk so macro-typed
+    declarations stop rebuilding it per statement; a new ``alias`` symbol
+    (or a fresh/checkpoint-restored parser) must force a rebuild with the
+    latest state instead of reusing a stale map.  Declaration-order
+    semantics (before/after a ``using``) must survive the memo.
+    """
+
+    def _count_builds(self):
+        """Monkeypatch ``_build_alias_map`` and return a resettable counter."""
+        orig = ca_fast._Parser._build_alias_map
+        counter = {"builds": 0}
+
+        def counting(self_parser):
+            counter["builds"] += 1
+            return orig(self_parser)
+
+        ca_fast._Parser._build_alias_map = counting
+
+        def reset():
+            counter["builds"] = 0
+
+        def restore():
+            ca_fast._Parser._build_alias_map = orig
+
+        return counter, reset, restore
+
+    def _variables(self, analysis):
+        return [(s.name, s.type) for s in analysis.symbols
+                if s.kind == "variable"]
 
     def test_macro_decl_before_using_not_registered_after_registered(self):
         marked = (u"#define W A\n"
@@ -709,6 +739,107 @@ class AliasMapCacheTests(unittest.TestCase):
         items = ca_fast.complete(marked.replace("|", ""), marked.index("|"),
                                  cache_key=3, version=1)
         self.assertIn("push_back", [d["trigger"] for d in items])
+
+    def test_alias_map_built_once_per_parse(self):
+        src = (u"#include <vector>\n"
+               u"using V = std::vector<int>;\n"
+               u"#define W V\n" +
+               u"".join(u"W v%d;\n" % i for i in range(30)))
+        counter, reset, restore = self._count_builds()
+        try:
+            a = ca_fast.FastEngine().analyze(src, cache_key=1, version=1)
+        finally:
+            restore()
+        self.assertEqual(counter["builds"], 1)
+        variables = [(n, t) for (n, t) in self._variables(a)
+                     if n.startswith("v")]
+        self.assertEqual(len(variables), 30)
+        # Every macro-typed declaration resolved identically.
+        self.assertEqual(len(set(t for (_, t) in variables)), 1)
+        self.assertEqual(variables[0][1], u"W")
+
+    def test_alias_map_rebuilt_when_alias_added_midparse(self):
+        # ``W a;`` parses before ``using V`` exists (macro expands to an
+        # unknown name, not type-like -> skipped); once the alias symbol is
+        # added the map must be rebuilt so ``W b;`` resolves as before.
+        src = (u"#define W V\n"
+               u"W a;\n"
+               u"using V = std::vector<int>;\n"
+               u"W b;\n")
+        counter, reset, restore = self._count_builds()
+        try:
+            a = ca_fast.FastEngine().analyze(src, cache_key=1, version=1)
+        finally:
+            restore()
+        self.assertEqual(counter["builds"], 2)
+        self.assertEqual(self._variables(a), [(u"b", u"W")])
+
+    def test_alias_map_not_reused_across_parses(self):
+        counter, reset, restore = self._count_builds()
+        resumes = []
+        orig_fc = ca_fast._Parser.from_checkpoint
+        ca_fast._Parser.from_checkpoint = classmethod(
+            lambda cls, *args, **kwargs:
+                resumes.append(1) or orig_fc.__func__(cls, *args, **kwargs))
+        eng = ca_fast.FastEngine()
+        try:
+            t1 = u"using V = std::vector<int>;\n#define W V\nW a;\n"
+            eng.analyze(t1, cache_key=7, version=1)
+            # Append-only edit: the engine re-parses (fresh parser here) and
+            # must rebuild from the new state instead of reusing parse 1's
+            # map.
+            reset()
+            t2 = t1 + u"W b;\n"
+            a2 = eng.analyze(t2, cache_key=7, version=2)
+            self.assertGreaterEqual(counter["builds"], 1)
+            self.assertIn((u"b", u"W"), self._variables(a2))
+            # Same-boundary edit: parse 2 captured a checkpoint at this
+            # token boundary, so the engine resumes from it; the restored
+            # parser must start with a cleared alias map.
+            reset()
+            t3 = t1 + u"W x;\n"
+            a3 = eng.analyze(t3, cache_key=7, version=3)
+            self.assertEqual(resumes, [1])
+            self.assertGreaterEqual(counter["builds"], 1)
+            self.assertIn((u"x", u"W"), self._variables(a3))
+            self.assertNotIn((u"b", u"W"), self._variables(a3))
+        finally:
+            ca_fast._Parser.from_checkpoint = orig_fc
+            restore()
+
+    def test_alias_map_cache_matches_uncached_build(self):
+        src = (u"#include <vector>\n"
+               u"#define W V\n"
+               u"W a;\n"
+               u"using V = std::vector<int>;\n"
+               u"W b;\n"
+               u"#define N I\n"
+               u"N c;\n"
+               u"using I = int;\n"
+               u"N d;\n"
+               u"using P = std::pair<int, int>;\n"
+               u"P e;\n"
+               u"W f;\n")
+
+        def snapshot(a):
+            return ([(s.name, s.kind, s.type, s.signature, s.offset,
+                      s.name_offset, s.end_offset, s.array_size,
+                      s.is_definition) for s in a.symbols],
+                    [(d.get("code"), d.get("offset"), d.get("en"))
+                     for d in a.diags])
+
+        cached = snapshot(
+            ca_fast.FastEngine().analyze(src, cache_key=1, version=1))
+        # Old behaviour: every caller rebuilds the map from ``by_name``.
+        orig = ca_fast._Parser._alias_map
+        ca_fast._Parser._alias_map = \
+            lambda self: ca_fast._Parser._build_alias_map(self)
+        try:
+            uncached = snapshot(
+                ca_fast.FastEngine().analyze(src, cache_key=1, version=1))
+        finally:
+            ca_fast._Parser._alias_map = orig
+        self.assertEqual(cached, uncached)
 
 
 class MacroArrayBoundsTests(unittest.TestCase):
@@ -746,6 +877,87 @@ class MacroArrayBoundsTests(unittest.TestCase):
                u"    return 0;\n"
                u"}\n")
         self.assertEqual(self._bounds(src), [])
+
+    def test_macro_size_after_redefine_reports_new_value(self):
+        # define 10 -> undef -> define 20: the subscript past the
+        # redefinition must be checked against the *new* value 20.
+        src = (u"#define N 10\n"
+               u"#undef N\n"
+               u"#define N 20\n"
+               u"int main() {\n"
+               u"    int a[N];\n"
+               u"    a[N] = 1;\n"
+               u"    return 0;\n"
+               u"}\n")
+        diags = self._bounds(src)
+        self.assertEqual(len(diags), 1)
+        self.assertIn("index 20", diags[0]["en"])
+        self.assertIn("size 20", diags[0]["en"])
+
+    def test_early_window_use_reported_after_redefine(self):
+        # define 10 -> a[N]=1 (window 1) -> undef -> define 20 -> b[N]=1:
+        # both subscripts are out of bounds, each against the definition
+        # live at its own offset (10 for the early window, 20 after).
+        src = (u"#define N 10\n"
+               u"int main() {\n"
+               u"    int a[N];\n"
+               u"    a[N] = 1;\n"
+               u"#undef N\n"
+               u"#define N 20\n"
+               u"    int b[N];\n"
+               u"    b[N] = 1;\n"
+               u"    return 0;\n"
+               u"}\n")
+        diags = self._bounds(src)
+        self.assertEqual(len(diags), 2)
+        self.assertIn("index 10", diags[0]["en"])
+        self.assertIn("size 10", diags[0]["en"])
+        self.assertIn("index 20", diags[1]["en"])
+        self.assertIn("size 20", diags[1]["en"])
+
+    def test_bare_redefinition_keeps_window_values(self):
+        # Same shape without #undef: a bare later #define closes window 1,
+        # so a[N]=1 must still report index 10 vs size 10 (not the later
+        # value 20) while b[N]=1 reports against 20.
+        src = (u"#define N 10\n"
+               u"int main() {\n"
+               u"    int a[N];\n"
+               u"    a[N] = 1;\n"
+               u"#define N 20\n"
+               u"    int b[N];\n"
+               u"    b[N] = 1;\n"
+               u"    return 0;\n"
+               u"}\n")
+        diags = self._bounds(src)
+        self.assertEqual(len(diags), 2)
+        self.assertIn("index 10", diags[0]["en"])
+        self.assertIn("size 10", diags[0]["en"])
+        self.assertIn("index 20", diags[1]["en"])
+        self.assertIn("size 20", diags[1]["en"])
+
+    def test_incremental_matches_full_after_undef_removal(self):
+        # v1 (define) -> v2 (append #undef) -> v3 (undef removed, uses
+        # added after its old offset).  The checkpoint must not carry the
+        # continuing parse's undef offset into the resume, and the
+        # incremental result must equal a fresh full parse of v3.
+        eng = ca_fast.FastEngine()
+        v1 = u"#define N 10\nint main() {\n"
+        eng.analyze(v1, cache_key=11, version=1)
+        eng.analyze(v1 + u"#undef N\n", cache_key=11, version=2)
+        v3 = v1 + u"    int a[N];\n    a[N] = 1;\n}\n"
+        a_inc = eng.analyze(v3, cache_key=11, version=3)
+        inc = [d.en for d in a_inc.diags if d.code == "array-bounds"]
+        a_full = ca_fast.FastEngine().analyze(v3, cache_key=12, version=1)
+        full = [d.en for d in a_full.diags if d.code == "array-bounds"]
+        self.assertEqual(
+            full,
+            [u"Array subscript out of bounds: index 10 exceeds size 10"])
+        self.assertEqual(inc, full)
+        # The restored macro must not carry a stale dead-zone offset.
+        self.assertIsNone(a_inc.macros["N"].undefined_at)
+        # The interval view and the dict view must agree: N live in v3.
+        self.assertTrue(ca_fast._macro_interval_active(
+            a_inc.macro_events, u"N", len(v1) + 5))
 
     def test_non_numeric_macro_size_stays_exempt(self):
         src = (u"#define N n\n"

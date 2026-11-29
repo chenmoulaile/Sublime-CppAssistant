@@ -411,6 +411,35 @@ class FunctionMacroCallFormTests(unittest.TestCase):
             ca_types.resolve_type("int (*)(int)", {}, macros, False),
             "int ()(int)")
 
+    def test_param_name_spelled_by_other_argument_survives(self):
+        # ``K``'s argument text is ``V``: single-pass substitution must keep
+        # it verbatim instead of letting ``V``'s pass rewrite it.
+        macros = ca_types.parse_macros("#define Map(K,V) std::map<K,V>\n")
+        self.assertEqual(
+            ca_types.resolve_type("Map<V, int>", {}, macros, False),
+            "std::map<V, int>")
+
+    def test_argument_with_parens_and_commas(self):
+        macros = ca_types.parse_macros("#define Pair(A,B) std::pair<A, B>\n")
+        self.assertEqual(
+            ca_types.resolve_type(
+                "Pair(std::function<void(int, int)>, char)", {}, macros,
+                False),
+            "std::pair<std::function<void(int, int)>, char>")
+
+    def test_parameter_used_multiple_times_in_body(self):
+        macros = ca_types.parse_macros(
+            "#define Dup(X) std::pair<X, std::allocator<X> >\n")
+        self.assertEqual(
+            ca_types.resolve_type("Dup(long long)", {}, macros, False),
+            "std::pair<long long, std::allocator<long long>>")
+
+    def test_argument_naming_another_param_not_rewritten(self):
+        macros = ca_types.parse_macros("#define Wrap(A,B) std::pair<A, B>\n")
+        self.assertEqual(
+            ca_types.resolve_type("Wrap(B, int)", {}, macros, False),
+            "std::pair<B, int>")
+
 
 if __name__ == "__main__":
     unittest.main()
