@@ -447,6 +447,10 @@ _clangd_state = {
     # buffer_id -> {"cc": 编辑代号, "items": [(trigger, 展开后插入文本, [头文件])]}
     # 记录最近一次补全候选附带的 #include 插入指令，供补全被接受后应用
     "pending_includes": {},
+    # buffer_id -> {"cc": 编辑代号, "items": [(trigger, 展开后插入文本)]}
+    # 记录最近一次补全候选中以 ')' 结尾的插入文本，供接受后检测并删除
+    # 多余括号（在已有 () 内/前接受带括号补全会留下 ()() 或 ...)）。
+    "pending_paren_fix": {},
     # (file, change_count, point, word) -> hover 文本；避免同一符号
     # 反复走一次 clangd 往返。
     "hover_cache": {},
@@ -1086,6 +1090,111 @@ def _expand_snippet_text(s):
     return _SNIPPET_FIELD_RE.sub(_sub, s or "")
 
 
+def _strip_duplicate_parens(insert):
+    """光标已在一个 '(' 内时，把补全自带的参数括号让给已有括号。
+
+    ``push_back(${1:x})`` -> ``push_back${1:x}``，``push_back()`` ->
+    ``push_back``。只处理以 ')' 结尾、且能找到与之配对的 '(' 的插入
+    文本；找到的括号体原样保留（占位符仍在，默认值会插进已有括号）。
+    返回 None 表示不适用。纯函数，便于单元测试。
+    """
+    s = insert or ""
+    if not s.endswith(")") or "(" not in s:
+        return None
+    # 从右往左找与末尾 ')' 配对的那个 '('：栈式扫描，字符串/括号都不
+    # 转义处理——插入文本是补全模板，不会包含真正的字符串字面量。
+    depth = 0
+    open_idx = -1
+    for i in range(len(s) - 1, -1, -1):
+        c = s[i]
+        if c == ")":
+            depth += 1
+        elif c == "(":
+            depth -= 1
+            if depth == 0:
+                open_idx = i
+                break
+    if open_idx <= 0 or depth != 0:
+        return None
+    body = s[open_idx + 1:-1]
+    head = s[:open_idx]
+    if not head:
+        return None
+    # 只动两种形态：带 snippet 占位符且括号体无嵌套括号的参数体，或空
+    # 括号。字面参数（如 `f(a, b)` 的文本补全）和嵌套调用体不碰，
+    # 避免把 `foo(bar(${1:x}))` 拼成 `foobar(...)` 之类的误伤。
+    if "(" in body or ")" in body:
+        return None
+    if not ("$" in body or body == ""):
+        return None
+    return head + body
+
+
+def _stash_paren_fix(view, dicts):
+    """记录本次补全候选中以 ')' 结尾的展开文本，供接受后括号修复。
+
+    Sublime 没有 completion-accepted 事件，与 _stash_includes 同一
+    套机制：on_text_changed 里比对插入文本，命中后检查其后的缓冲
+    文本是否多出 ')' 或 '()'，多则删掉冗余部分。
+    """
+    try:
+        if not _s("fix_duplicate_parens", True):
+            return
+        items = []
+        seen = set()
+        for d in dicts:
+            expanded = _expand_snippet_text(d.get("insert") or "")
+            if not expanded or not expanded.endswith(")"):
+                continue
+            trig = d.get("trigger") or ""
+            if trig in seen:
+                continue
+            seen.add(trig)
+            items.append((trig, expanded))
+        bid = view.buffer_id()
+        if not items:
+            _clangd_state["pending_paren_fix"].pop(bid, None)
+            return
+        _clangd_state["pending_paren_fix"][bid] = {
+            "cc": view.change_count(),
+            "items": items,
+        }
+    except Exception as e:
+        _log_error("paren fix staging", e)
+
+
+def _apply_paren_context(view, text, off, prefix, dicts):
+    """按光标上下文处理候选括号：在已有 '(' 内则剥掉候选自带括号，
+
+    同时为所有以 ')' 结尾的候选暂存接受后修复信息。clangd 缓存命中
+    与内置引擎两条路径都要走这里，否则同一候选两条路径行为不一致。
+    """
+    try:
+        if not _s("fix_duplicate_parens", True):
+            return dicts
+        ws = off - len(prefix or "")
+        strip_parens = False
+        if ws >= 0 and text[ws:off] == (prefix or ""):
+            i = ws - 1
+            while i >= 0 and text[i] in " \t":
+                i -= 1
+            after = text[off:off + 2].lstrip()
+            strip_parens = (i >= 0 and text[i] == "("
+                            and after.startswith(")"))
+        if strip_parens:
+            for d in dicts:
+                ins = d.get("insert")
+                if not ins:
+                    continue
+                stripped = _strip_duplicate_parens(ins)
+                if stripped is not None:
+                    d["insert"] = stripped
+        _stash_paren_fix(view, dicts)
+    except Exception as e:
+        _log_error("paren context", e)
+    return dicts
+
+
 def _stash_includes(view, dicts):
     """记录本次补全候选附带的 #include 插入指令（clangd header-insertion）。
 
@@ -1336,6 +1445,7 @@ class CaEventListener(sublime_plugin.EventListener):
         # 跨来源再收一次：clangd 结果也会带上用户片段/模板包，同一
         # trigger 只留一条（内置类型优先，其次用户片段）。
         dicts = _dedupe_by_trigger(dicts)
+        dicts = _apply_paren_context(view, text, off, prefix, dicts)
         items = [_make_item(d) for d in dicts]
         return sublime.CompletionList(items, flags)
 
@@ -1375,6 +1485,8 @@ class CaEventListener(sublime_plugin.EventListener):
                     dicts = _snippet_items_for_prefix(prefix) + items
                     _attach_pbds_includes(dicts)
                     _stash_includes(view, dicts)
+                    dicts = _apply_paren_context(view, text, off, prefix,
+                                                 dicts)
                     return dicts
                 return None
         # 默认完全异步：UI 线程零阻塞，首弹窗为内置数据库结果，clangd
@@ -1435,7 +1547,74 @@ class CaEventListener(sublime_plugin.EventListener):
 
     # ---- 补全被接受后的头文件插入 ----
     def on_text_changed_async(self, view, changes):
+        self._maybe_fix_trailing_parens(view, changes)
         self._maybe_apply_pending_includes(view, changes)
+
+    def _maybe_fix_trailing_parens(self, view, changes):
+        """检测"补全带出了多余括号"并删掉冗余的一个 ')' 或一对 '()'。
+
+        在已有 ``()`` 前接受 ``push_back(${1:x})`` 这类补全时会留下
+        ``push_back(x)()``；在没有补全括号保护的场景（设置关闭、剥括
+        号不适用）也会留下 ``push_back(x))``。这里比对本次插入文本与
+        暂存候选，命中且其后紧跟冗余括号时交给 TextCommand 删除。
+        误报后果只是删掉一个紧跟的空括号对，风险可接受。
+        """
+        try:
+            if not _is_cpp(view):
+                return
+            if not _s("fix_duplicate_parens", True):
+                return
+            pend = _clangd_state["pending_paren_fix"].get(view.buffer_id())
+            if not pend:
+                return
+            cc = view.change_count()
+            if cc <= pend["cc"] or cc > pend["cc"] + 8:
+                # 太旧或与快照脱节：直接丢弃（下次补全会重新暂存）
+                _clangd_state["pending_paren_fix"].pop(view.buffer_id(), None)
+                return
+            items = pend["items"]
+            fix = None  # (erase_start, erase_len)，最终缓冲坐标
+            delta = 0
+            for ch in changes:
+                try:
+                    a_pt, b_pt, txt = ch[0], ch[1], ch[2]
+                except Exception:
+                    continue
+                start = a_pt + delta
+                delta += len(txt) - (b_pt - a_pt) \
+                    if isinstance(txt, str) else 0
+                if not isinstance(txt, str) or len(txt) < 2 \
+                        or not txt.endswith(")"):
+                    continue
+                hit = False
+                for _trig, expanded in items:
+                    if expanded and expanded in txt:
+                        hit = True
+                        break
+                if not hit:
+                    continue
+                after_pt = start + len(txt)
+                size = view.size()
+                if after_pt >= size:
+                    continue
+                after = view.substr(
+                    sublime.Region(after_pt, min(after_pt + 2, size)))
+                if after.startswith("()"):
+                    fix = (after_pt, 2)
+                elif after.startswith(")"):
+                    fix = (after_pt, 1)
+                break
+            _clangd_state["pending_paren_fix"].pop(view.buffer_id(), None)
+            if not fix:
+                return
+            erase_pt, erase_len = fix
+            sublime.set_timeout(
+                lambda: view.run_command("ca_fix_trailing_parens",
+                                         {"pt": erase_pt,
+                                          "length": erase_len})
+                if view.is_valid() else None, 0)
+        except Exception as e:
+            _log_error("paren fix detect", e)
 
     def _maybe_apply_pending_includes(self, view, changes):
         """检测"补全被接受"并触发智能头文件插入。

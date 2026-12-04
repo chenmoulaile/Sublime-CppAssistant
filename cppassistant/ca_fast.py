@@ -151,7 +151,7 @@ class Analysis(object):
         "comment_ranges", "line_starts", "line_states", "lex_ms", "parse_ms",
         "total_ms", "completion_cache", "text_len", "incremental",
         "reused_tokens", "auto_types", "parser_checkpoint", "macros",
-        "macro_events",
+        "macro_events", "basic_problems",
     )
 
     def __init__(self):
@@ -181,6 +181,9 @@ class Analysis(object):
         self.incremental = False
         self.reused_tokens = 0
         self.auto_types = None
+        # Memoised basic_checks output for this exact revision: the check
+        # pipeline runs on every keystroke and must not re-derive it.
+        self.basic_problems = None
         # Structured #define metadata used by type/member completion.
         self.macros = {}
         # Define/undef intervals (see _Parser.macro_events).
@@ -2696,6 +2699,10 @@ def _decl_pattern(name):
 # The same-text fast path needs at most the current and the previous
 # revision; one full Analysis per keystroke revision was ~8.4MB @100KB.
 _TEXT_CACHE_LIMIT = 2
+# Legacy-fallback re-scan reuse window (ms).  Within the window a repeated
+# same-word query returns the previous pool instead of re-scanning the
+# whole buffer on the UI thread.
+_LEGACY_FALLBACK_THROTTLE_MS = 400.0
 
 
 def _macro_interval_active(events, name, offset):
@@ -2732,6 +2739,14 @@ class FastEngine(object):
         # Content-keyed instant-check results: same text under a new
         # version/cache_key must not re-lex (every keystroke bumps version).
         self._check_text_cache = {}
+        # Legacy-fallback result reuse: ca_engine.analyze re-scans the whole
+        # buffer (O(N) regex sweeps) on every keystroke it runs.  While the
+        # user keeps typing inside one word the result pool barely changes,
+        # so recent results are reused (re-filtered by the new prefix in
+        # _finish_items) instead of re-scanning.
+        self._legacy_fallback = {
+            "key": None, "prefix": None, "at": 0.0, "items": [],
+        }
         self.stats = {
             "analyses": 0,
             "incremental": 0,
@@ -2753,6 +2768,9 @@ class FastEngine(object):
         self._check_cache.clear()
         self._check_order = []
         self._check_text_cache.clear()
+        self._legacy_fallback = {
+            "key": None, "prefix": None, "at": 0.0, "items": [],
+        }
 
     def cache_size(self):
         """Number of cached buffer revisions (for status output/tests)."""
@@ -3108,12 +3126,32 @@ class FastEngine(object):
         legacy = _legacy_engine()
         if legacy is None:
             return []
+        # The fallback re-scans the whole buffer (env rebuild + O(N) regex
+        # sweeps, ~1ms per 500B).  While the user keeps typing inside one
+        # word the user-symbol pool cannot change, so a recent result is
+        # reused: _finish_items re-filters it against the new prefix.
+        # A longer prefix never needs a fresh scan (candidates only shrink;
+        # prefix matching in the legacy engine is monotone the same way).
+        st = self._legacy_fallback
+        now = time.perf_counter() * 1000.0
+        if cache_key is not None and st.get("key") == cache_key:
+            last_prefix = st.get("prefix") or ""
+            if (prefix == last_prefix or
+                    (prefix and prefix.startswith(last_prefix))) and \
+                    now - st.get("at", 0.0) < _LEGACY_FALLBACK_THROTTLE_MS:
+                return list(st.get("items") or [])
         try:
-            return legacy.analyze(text, offset, cache_key=cache_key,
-                                  cache_version=version,
-                                  clangd_style=clangd_style)
+            items = legacy.analyze(text, offset, cache_key=cache_key,
+                                   cache_version=version,
+                                   clangd_style=clangd_style)
         except Exception:
             return []
+        if cache_key is not None:
+            st["key"] = cache_key
+            st["prefix"] = prefix
+            st["at"] = now
+            st["items"] = items
+        return items
 
     def _include_complete(self, text, offset, prefix):
         line_start = text.rfind("\n", 0, offset) + 1
@@ -3709,6 +3747,44 @@ class FastEngine(object):
                     hit[1] == len(text) and \
                     (hit[2] is text or hit[2] == text):
                 return hit[3]
+        # Share the incremental analysis: while typing, the completion path
+        # has almost always just analysed this exact text (the check cache
+        # never hits because text and version change together).  Deriving
+        # the basic diags from the shared token stream avoids a second
+        # full lex per keystroke; the result is memoised on the Analysis.
+        shared = None
+        cand = self._text_cache.get(sig)
+        if cand is not None and (cand.text is text or cand.text == text):
+            shared = cand
+        if shared is None and cache_key is not None:
+            cand = self._cache.get(cache_key)
+            if cand is not None and (cand.text is text or cand.text == text):
+                shared = cand
+        if shared is not None:
+            problems = shared.basic_problems
+            if problems is None:
+                diags = shared.lex_diags + \
+                    _bracket_diags(text, shared.tokens) + \
+                    _pp_diags(text, shared.tokens)
+                diags.sort(key=lambda d: (d.offset, d.line, d.col))
+                problems = [d.as_tuple() for d in diags]
+                shared.basic_problems = problems
+            if cache_key is not None:
+                if cache_key in self._check_cache:
+                    try:
+                        self._check_order.remove(cache_key)
+                    except ValueError:
+                        pass
+                self._check_cache[cache_key] = (
+                    version, len(text), text, problems)
+                self._check_order.append(cache_key)
+                while len(self._check_order) > 8:
+                    old = self._check_order.pop(0)
+                    self._check_cache.pop(old, None)
+            self._check_text_cache[sig] = (text, problems)
+            while len(self._check_text_cache) > 4:
+                self._check_text_cache.pop(next(iter(self._check_text_cache)))
+            return problems
         t0 = time.perf_counter()
         starts = _line_starts(text)
         states = [_NORMAL_STATE] * (len(starts) + 1)
