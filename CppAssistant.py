@@ -1330,6 +1330,38 @@ class CaInsertPendingIncludesCommand(sublime_plugin.TextCommand):
             sublime.set_timeout(lambda: _warm_clangd_document(view), 0)
 
 
+class CaFixTrailingParensCommand(sublime_plugin.TextCommand):
+    """删掉接受补全后紧跟插入文本的多余括号。
+
+    ``_maybe_fix_trailing_parens`` 算出最终缓冲坐标后调用本命令（Sublime
+    不允许在 on_text_changed 里直接改缓冲）。``length`` 只会是 1（一个
+    多余的 ``)``）或 2（一对多余的 ``()``）；坐标越界时什么都不做。
+    """
+
+    def run(self, edit, pt=None, length=None):
+        if pt is None or not length:
+            return
+        view = self.view
+        try:
+            pt = int(pt)
+            length = int(length)
+        except (TypeError, ValueError):
+            return
+        if length <= 0:
+            return
+        size = view.size()
+        if pt < 0 or pt >= size:
+            return
+        end = min(pt + length, size)
+        if end <= pt:
+            return
+        # 只删括号字符，避免把调用方算错坐标时的普通代码吃掉。
+        doomed = view.substr(sublime.Region(pt, end))
+        if doomed.strip("()"):
+            return
+        view.erase(edit, sublime.Region(pt, end))
+
+
 def _maybe_refresh_popup(view, key):
     """clangd 异步结果到达后，若弹窗仍开着且文本未变，重开弹窗换上新结果。
 
@@ -2450,19 +2482,20 @@ def run_basic_check(view):
     def worker():
         try:
             if _s("enable_fast_engine", True):
-                # 独立缓存键：与补全/跳转的分析互不覆盖。
-                problems = ca_fast.basic_checks(
-                    src, cache_key=("basic", vid), version=src_hash)
+                # 一次分析产出两路诊断。原先 basic_checks 与 diagnostics
+                # 各用一个 cache_key，等于对同一份文本做两次全量扫描
+                # （实测 31KB 文件：词法 37ms + 完整分析 40ms）。改为先
+                # 取完整分析，再从它的 token 流导出词法 tier，两者共用
+                # 同一次 lex/parse。
+                a = ca_fast.analyze(src, cache_key=("fastdiag", vid),
+                                    version=src_hash)
+                problems = ca_fast.basic_checks_from_analysis(a)
                 diags = _basic_diags(problems)
                 # 词法 tier 没有数组越界等 parser 级诊断（README 承诺
-                # `int a[10]; a[10] = 1` 立刻标红），这里走带缓存与增量
-                # 的完整分析补齐；成本与补全同源。
+                # `int a[10]; a[10] = 1` 立刻标红），这里并入结构诊断。
                 try:
                     diags = _merge_fast_diags(
-                        diags,
-                        ca_fast.diagnostics(
-                            src, cache_key=("fastdiag", vid),
-                            version=src_hash))
+                        diags, ca_fast.diagnostics_from_analysis(a))
                 except Exception as e:
                     _log_error("fast structural check", e)
             else:

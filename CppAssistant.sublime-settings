@@ -120,6 +120,16 @@
     //   true  (default) insert PBDS headers automatically. /   true（默认）自动插入 PBDS 头文件。
     //   false never insert them (still shows the completion). /   false 不自动插入（补全本身仍可用）。
     "cpp_auto_insert_pbds_includes": true,
+    // Duplicate-paren repair: accepting a completion that carries its own / 重复括号修复：接受自带括号组的补全时，避免留下
+    // argument list must not leave a second pair behind. Two layers: / 第二对括号。两层保护：
+    //   - before insertion: when the caret already sits inside an existing /   - 插入前：光标已在某个 '(' 内且其后紧跟 ')' 时，
+    //     '(' and a ')' follows, the candidate's own parens are stripped /     直接剥掉候选自带的括号组；
+    //     (push_back(${1:x}) -> push_back${1:x}); /     （push_back(${1:x}) -> push_back${1:x}）；
+    //   - after insertion: if a redundant ')' or '()' still follows the /   - 插入后：若插入文本后仍紧跟多余的 ')' 或 '()'，
+    //     inserted text, it is deleted. /     接受后自动删除。
+    //   true  (default) repair duplicates. /   true（默认）修复重复括号。
+    //   false leave whatever Sublime inserted. /   false 保持 Sublime 插入的原样。
+    "fix_duplicate_parens": true,
     // Status bar hints: show the active completion source (clangd / builtin) / 状态栏提示：显示当前补全来源（clangd / builtin）、
     // and the signature of the call under the cursor, including which / 光标所在调用的签名，以及当前是第几个实参
     // argument you are typing, e.g. / 例如

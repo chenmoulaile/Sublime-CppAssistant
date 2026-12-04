@@ -1324,9 +1324,15 @@ class _Parser(object):
         new_type_scopes = {}
         for name, sc in self.type_scopes.items():
             new_type_scopes[name] = _clone_scope(sc, memo)
-        new_token_scope = [
-            _clone_scope(s, memo) if s is not None else None
-            for s in self.token_scope[:index]]
+        # ``token_scope`` is a flat list of Scope references that ``_build``
+        # only ever *replaces* by index (``self.token_scope[i] = ...``); no
+        # entry is mutated in place.  ``from_checkpoint`` copies the list
+        # before resuming, so the snapshot can share the slice verbatim
+        # instead of re-resolving 12k entries through ``_clone_scope``
+        # (6.5ms -> 0.07ms per keystroke).  Every Scope reachable from the
+        # prefix is already cloned by the loops above, so aliasing stays
+        # exactly as before.
+        new_token_scope = self.token_scope[:index]
         # Macros are cloned too: the continuing parse mutates
         # ``undefined_at`` in place when it replays an ``#undef``, and a
         # shared object would smuggle that dead-zone offset into any later
@@ -2939,6 +2945,7 @@ class FastEngine(object):
         tokens = kept_tokens + new_tokens
         lex_diags = kept_lex + new_diags
         comments = kept_comments + new_comments
+        kept_count = len(kept_tokens)
         bracket = _bracket_diags(text, tokens)
 
         # Resume the parser from the previous analysis' prefix snapshot when
@@ -2946,7 +2953,6 @@ class FastEngine(object):
         # keystrokes at one cursor almost always do, so only the handful of
         # tokens after the edit get re-parsed.  A snapshot is always captured
         # at this boundary so the next keystroke can resume again.
-        kept_count = len(kept_tokens)
         cp = getattr(old, "parser_checkpoint", None)
         if cp is not None and cp["index"] == kept_count:
             parser, stack, stmt_start, paren_depth, resume_at = \
@@ -2964,7 +2970,15 @@ class FastEngine(object):
         a.version = version
         a.text_len = len(text)
         a.tokens = tokens
-        a.token_starts = [t.start for t in tokens]
+        # The kept prefix is byte-identical to the previous revision, so its
+        # offsets can be sliced from the old list instead of being rebuilt
+        # from every token object (~1ms -> ~0.08ms on a 12k-token buffer).
+        old_starts = old.token_starts
+        if len(old_starts) >= kept_count:
+            a.token_starts = old_starts[:kept_count] + \
+                [t.start for t in new_tokens]
+        else:
+            a.token_starts = [t.start for t in tokens]
         a.line_starts = new_starts
         a.line_states = states
         a.comment_ranges = comments
@@ -3717,6 +3731,10 @@ class FastEngine(object):
 
     def diagnostics(self, text, cache_key=None, version=None):
         a = self.analyze(text, cache_key, version)
+        return self._diag_dicts(a)
+
+    @staticmethod
+    def _diag_dicts(a):
         return [{
             "line": d.line,
             "col": d.col,
@@ -3726,6 +3744,35 @@ class FastEngine(object):
             "code": d.code,
             "offset": d.offset,
         } for d in a.diags]
+
+    @staticmethod
+    def _basic_from_analysis(a):
+        """Lexer-tier problems derived from an existing Analysis.
+
+        Memoised on the Analysis so the check path and any later caller
+        share one derivation instead of re-running the bracket and
+        preprocessor sweeps over the same token stream.
+        """
+        problems = a.basic_problems
+        if problems is None:
+            diags = a.lex_diags + _bracket_diags(a.text, a.tokens) + \
+                _pp_diags(a.text, a.tokens)
+            diags.sort(key=lambda d: (d.offset, d.line, d.col))
+            problems = [d.as_tuple() for d in diags]
+            a.basic_problems = problems
+        return problems
+
+    def basic_checks_from_analysis(self, a):
+        """``basic_checks`` for a caller that already holds an Analysis.
+
+        Lets the instant-check path lex and parse once and take both the
+        lexer tier and the structural diagnostics from that single run.
+        """
+        return self._basic_from_analysis(a)
+
+    def diagnostics_from_analysis(self, a):
+        """``diagnostics`` for a caller that already holds an Analysis."""
+        return self._diag_dicts(a)
 
     def basic_checks(self, text, cache_key=None, version=None):
         """Lexer-only instant checks (no structural parse).
@@ -3752,6 +3799,12 @@ class FastEngine(object):
         # never hits because text and version change together).  Deriving
         # the basic diags from the shared token stream avoids a second
         # full lex per keystroke; the result is memoised on the Analysis.
+        #
+        # Only an *already cached* analysis is reused.  Forcing one here
+        # was measured and rejected: the incremental analysis costs as much
+        # as the standalone lex it would replace (41-49ms vs 34-40ms on a
+        # 31KB buffer), so the check gets no faster, and it would also run
+        # the structural parser on a path that is documented as lexer-only.
         shared = None
         cand = self._text_cache.get(sig)
         if cand is not None and (cand.text is text or cand.text == text):
@@ -3761,14 +3814,7 @@ class FastEngine(object):
             if cand is not None and (cand.text is text or cand.text == text):
                 shared = cand
         if shared is not None:
-            problems = shared.basic_problems
-            if problems is None:
-                diags = shared.lex_diags + \
-                    _bracket_diags(text, shared.tokens) + \
-                    _pp_diags(text, shared.tokens)
-                diags.sort(key=lambda d: (d.offset, d.line, d.col))
-                problems = [d.as_tuple() for d in diags]
-                shared.basic_problems = problems
+            problems = self._basic_from_analysis(shared)
             if cache_key is not None:
                 if cache_key in self._check_cache:
                     try:
@@ -3845,3 +3891,11 @@ def diagnostics(text, cache_key=None, version=None):
 
 def basic_checks(text, cache_key=None, version=None):
     return _ENGINE.basic_checks(text, cache_key, version)
+
+
+def basic_checks_from_analysis(a):
+    return _ENGINE.basic_checks_from_analysis(a)
+
+
+def diagnostics_from_analysis(a):
+    return _ENGINE.diagnostics_from_analysis(a)
