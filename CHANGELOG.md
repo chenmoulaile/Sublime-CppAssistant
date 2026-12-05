@@ -3,6 +3,30 @@
 All notable changes to CppAssistant are documented here. The project follows
 semantic versioning; Package Control installs the newest tag.
 
+## v2.3.7 — 2026-12-05
+
+### Fixed
+
+- **Macro container completion.** Object macros used as type aliases now expand
+  correctly, function macros instantiate with nested template arguments (both
+  `Vec<int>` and `VEC(int)` forms), alias chains/cycles terminate safely, and
+  out-of-bounds diagnostics are `#undef`-aware. Macro arguments are substituted
+  in a single pass and the alias map is cached per parse.
+- **Trailing-parenthesis fix.** Added the `ca_fix_trailing_parens` command and
+  setting; the check path is merged into a single analysis pass.
+- **Lint sensitivity.** The no-engine path no longer over-reports, and the
+  legacy fallback is throttled.
+
+### Performance
+
+- Faster no-engine analysis via per-parse alias caching and single-pass macro
+  argument substitution; the combined check path avoids duplicate work.
+
+### Tests
+
+- 347 tests pass (2 skipped). Added `tools/review.py` gate, `tools/bench_no_engine.py`
+  benchmark and `MAINTENANCE.md`.
+
 ## v2.3.6 — 2026-11-22
 
 ### Fixed

@@ -1,0 +1,14 @@
+CppAssistant 2.3.7
+
+- Macro container completion is more accurate: object macros used as type
+  aliases expand correctly, function macros handle nested template arguments
+  (Vec<int> and VEC(int)), alias chains/cycles stop safely, and out-of-bounds
+  diagnostics respect #undef.
+- New "Fix trailing parentheses" command (ca_fix_trailing_parens) with a
+  matching setting; the check runs as a single analysis pass.
+- Lint no longer over-reports on the no-engine path, and the legacy fallback is
+  throttled for smoother typing.
+- Faster no-engine analysis thanks to per-parse alias caching and single-pass
+  macro argument substitution.
+
+See CHANGELOG.md for details.
