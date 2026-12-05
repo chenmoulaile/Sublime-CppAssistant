@@ -6,10 +6,13 @@ Run from the repository root:
     python -m unittest discover -s tests -v
 """
 
+import io
 import json
 import os
 import sys
 import tempfile
+import threading
+import time
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -94,6 +97,100 @@ class ClangdHelperTests(unittest.TestCase):
             ca_clangd._norm_uri("file:///tmp/Foo.cpp"),
             ca_clangd._norm_uri("file:///tmp/foo.cpp"))
 
+    def test_sync_document_versions_are_monotonic(self):
+        client = ca_clangd.ClangdClient("", [], None)
+        client.proc = object()
+        client._write_frame = lambda obj: None
+        path = os.path.join(tempfile.gettempdir(), "ca-versions.cpp")
+        uri = ca_clangd.path_to_uri(path)
+        self.assertTrue(client.sync_document(path, "int a;"))
+        self.assertEqual(client._doc_versions[uri], 1)
+        self.assertTrue(client.sync_document(path, "int b;"))
+        self.assertEqual(client._doc_versions[uri], 2)
+        # Unchanged text sends nothing and must not bump the version.
+        self.assertFalse(client.sync_document(path, "int b;"))
+        self.assertEqual(client._doc_versions[uri], 2)
+
+    def test_sync_document_serializes_concurrent_writers(self):
+        client = ca_clangd.ClangdClient("", [], None)
+        client.proc = object()
+        started = threading.Event()
+        release = threading.Event()
+        events = []
+
+        def slow_write(obj):
+            events.append(("start", obj["method"]))
+            if len(events) == 1:
+                started.set()
+                release.wait(5)
+            events.append(("end", obj["method"]))
+
+        client._write_frame = slow_write
+        path = os.path.join(tempfile.gettempdir(), "ca-sync.cpp")
+        first = threading.Thread(target=client.sync_document,
+                                 args=(path, "int a;"))
+        first.start()
+        self.assertTrue(started.wait(5))
+        second = threading.Thread(target=client.sync_document,
+                                  args=(path, "int b;"))
+        second.start()
+        time.sleep(0.05)
+        # Without the document lock the second didOpen/didChange would
+        # interleave with the first.
+        self.assertEqual(len(events), 1)
+        release.set()
+        first.join(5)
+        second.join(5)
+        self.assertEqual([e[0] for e in events],
+                         ["start", "end", "start", "end"])
+
+    def test_reader_loop_survives_dispatch_error(self):
+        class _Proc(object):
+            def __init__(self, data):
+                self.stdout = io.BytesIO(data)
+
+        client = ca_clangd.ClangdClient("", [], None)
+        client.proc = _Proc(b"Content-Length: 2\r\n\r\nAA"
+                            b"Content-Length: 2\r\n\r\nBB")
+        seen = []
+
+        def dispatch(body):
+            seen.append(body)
+            if body == b"AA":
+                raise RuntimeError("boom")
+
+        client._dispatch = dispatch
+        client._reader_loop()
+        # One bad message must not kill the reader thread.
+        self.assertEqual(seen, [b"AA", b"BB"])
+        self.assertTrue(client._dead.is_set())
+
+    def test_read_exact_rejects_bogus_lengths(self):
+        stream = io.BytesIO(b"abc")
+        self.assertIsNone(
+            ca_clangd.ClangdClient._read_exact(stream, -1))
+        self.assertIsNone(ca_clangd.ClangdClient._read_exact(
+            stream, ca_clangd.ClangdClient._MAX_MESSAGE_BYTES + 1))
+        self.assertEqual(
+            ca_clangd.ClangdClient._read_exact(stream, 3), b"abc")
+
+    def test_shutdown_without_process_is_safe(self):
+        client = ca_clangd.ClangdClient("", [], None)
+        client.shutdown()
+        self.assertTrue(client._dead.is_set())
+
+    def test_document_version_counters_are_pruned(self):
+        client = ca_clangd.ClangdClient("", [], None)
+        client.proc = object()
+        client._write_frame = lambda obj: None
+        path = os.path.join(tempfile.gettempdir(), "ca-prune.cpp")
+        client.open_document(path, "int a;")
+        cap = ca_clangd.ClangdClient._MAX_VERSION_COUNTERS
+        for i in range(cap + 1):
+            client._doc_version_counters["file:///old%d.cpp" % i] = i
+        client.close_document(path)
+        self.assertLessEqual(len(client._doc_version_counters), cap)
+
     def test_offset_from_position_handles_utf16(self):
         text = u"a\U0001F600b\nc"
         self.assertEqual(
@@ -108,6 +205,13 @@ class ClangdHelperTests(unittest.TestCase):
         self.assertEqual(
             ca_clangd.offset_from_position(
                 text, {"line": 1, "character": 1}), 5)
+
+    def test_line_col_utf16_ignores_crlf_terminator(self):
+        text = u"ab\r\ncd"
+        self.assertEqual(ca_clangd.line_col_utf16(text, 2), (0, 2))
+        # Position on the '\n' of a CRLF line: the '\r' is terminator.
+        self.assertEqual(ca_clangd.line_col_utf16(text, 3), (0, 2))
+        self.assertEqual(ca_clangd.line_col_utf16(text, 5), (1, 1))
 
     def test_offset_from_position_clamps_and_ignores_cr(self):
         text = u"a\r\nb"
@@ -368,6 +472,18 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(entry["annotation"], u"参数")
         self.assertEqual(entry["annotation_en"], u"parameter")
 
+    def test_range_for_element_uses_container_members(self):
+        # `std::pair<...>` is fully qualified: the old raw startswith("pair")
+        # check never matched and the generic member list was shown instead.
+        src = (u"vector<pair<int, int>> v;\n"
+               u"for (auto& e : v) {\n"
+               u"    e.\n"
+               u"}\n")
+        offset = src.index(u"e.") + 2
+        triggers = [r["trigger"] for r in ca_engine.analyze(src, offset)]
+        self.assertIn("first", triggers)
+        self.assertIn("second", triggers)
+
     def test_user_function_signature_detail(self):
         src = (u"void solve(int n) {\n"
                u"    sol\n"
@@ -597,6 +713,11 @@ class CpDatabaseTests(unittest.TestCase):
         self.assertNotEqual(entry["detail"], "#include "
                             "ext/pb_ds/assoc_container.hpp")
 
+    def test_include_completion_filters_by_typed_header(self):
+        by_trigger = self._items(u"#include <optional")
+        self.assertIn("optional", by_trigger)
+        self.assertNotIn("vector", by_trigger)
+
     def test_bits_header_detail_explains_pbds_gap(self):
         by_trigger = self._items(u"#include <bits/std")
         self.assertIn("PBDS", by_trigger["bits/stdc++.h"]["detail"])
@@ -628,6 +749,24 @@ class CpDatabaseTests(unittest.TestCase):
         env = ca_engine.build_env(src)
         self.assertEqual(env["param_types"]["n"], u"int")
         self.assertEqual(env["param_types"]["a"], u"vector<int>&")
+
+
+class SplicedCommentTests(unittest.TestCase):
+    """A // comment ending in a backslash continues on the next line."""
+
+    def test_basic_checks_ignores_spliced_comment(self):
+        code = u"// comment \\\nint a[2;\nint b;\n"
+        self.assertEqual(ca_engine.basic_checks(code), [])
+
+    def test_basic_checks_line_numbers_after_spliced_comment(self):
+        code = u"// comment \\\nstill comment\nint a[2;\n"
+        problems = ca_engine.basic_checks(code)
+        self.assertEqual([(p[0], p[2]) for p in problems], [(3, "error")])
+
+    def test_format_keeps_spliced_comment_line(self):
+        # As code the line would be reformatted to `int x = 1;`.
+        out = ca_engine.format_code(u"// comment \\\nint x=1;\n")
+        self.assertIn(u"int x=1;", out)
 
 
 if __name__ == "__main__":

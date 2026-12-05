@@ -72,7 +72,10 @@ class CXType(ctypes.Structure):
 class CXUnsavedFile(ctypes.Structure):
     _fields_ = [("Filename", ctypes.c_char_p),
                 ("Contents", ctypes.c_char_p),
-                ("Length", ctypes.c_ulonglong)]
+                # The C API declares `unsigned long` (4 bytes on Windows,
+                # 8 on LP64 Unix); c_ulonglong happened to work on 64-bit
+                # little-endian but is not the declared type.
+                ("Length", ctypes.c_ulong)]
 
 
 class CXCompletionResult(ctypes.Structure):
@@ -175,6 +178,32 @@ class SemanticError(Exception):
     """Raised when libclang is missing, cannot be loaded, or fails to parse."""
 
 
+# A PCH directory untouched for this long may be swept.  The PCH cache is
+# shared by every Sublime window, so age (not "not mine") decides.
+_PCH_MAX_AGE = 3 * 24 * 3600.0
+
+
+def _char_column(text, line, byte_col):
+    """Convert libclang's 1-based UTF-8 byte column to a character column.
+
+    libclang reports byte offsets, while Sublime's ``text_point`` counts
+    characters; non-ASCII text earlier on the line otherwise shifts every
+    underline and F12 target to the right.
+    """
+    if byte_col <= 1 or not text:
+        return max(byte_col, 1)
+    start = 0
+    for _ in range(max(int(line or 1) - 1, 0)):
+        nl = text.find("\n", start)
+        if nl < 0:
+            return byte_col
+        start = nl + 1
+    nl = text.find("\n", start)
+    end = nl if nl >= 0 else len(text)
+    prefix = text[start:end].encode("utf-8")[:max(byte_col - 1, 0)]
+    return len(prefix.decode("utf-8", "replace")) + 1
+
+
 # ---------------------------------------------------------------------------
 # Discovery
 # ---------------------------------------------------------------------------
@@ -200,7 +229,10 @@ def _add_dir(out, path):
 
 def _add_glob(out, pattern):
     try:
-        out.extend(sorted(glob.glob(pattern), reverse=True))
+        # Newest LLVM first: a plain reverse string sort puts llvm-9 before
+        # llvm-18, and find_libclang returns the first loadable candidate.
+        out.extend(sorted(glob.glob(pattern), key=_version_key,
+                          reverse=True))
     except Exception:
         pass
 
@@ -330,19 +362,17 @@ def find_libclang(configured=None):
         if key in seen:
             continue
         seen.add(key)
-        if os.path.isfile(path):
-            return path
-        # find_library may return a soname that the loader can resolve.
-        # Only accept absolute paths or paths that exist.
-        if not os.path.isabs(path) and not os.path.exists(path):
-            continue
-        # Try to load it - if it works, return the soname
-        try:
-            loader = ctypes.WinDLL if os.name == "nt" else ctypes.CDLL
-            loader(path)
-            return path
-        except OSError:
-            continue
+        if os.path.isfile(path) or (
+                not os.path.isabs(path) and not os.path.exists(path)):
+            # Try to load it - a stale or wrong-architecture libclang in
+            # libs/ must not shadow a working LLVM install further down the
+            # list, and find_library may return a loader-resolvable soname.
+            try:
+                loader = ctypes.WinDLL if os.name == "nt" else ctypes.CDLL
+                loader(path)
+                return path
+            except OSError:
+                continue
     return None
 
 
@@ -404,6 +434,7 @@ def _version_tuple(text):
 
 
 def _clangpp_version(path):
+    proc = None
     try:
         creationflags = 0x08000000 if os.name == "nt" else 0
         startupinfo = _hidden_startupinfo()
@@ -413,6 +444,16 @@ def _clangpp_version(path):
             creationflags=creationflags, startupinfo=startupinfo)
         out, _ = proc.communicate(timeout=15)
         return _version_tuple(out.decode("utf-8", "replace"))
+    except subprocess.TimeoutExpired:
+        # Without this the driver keeps running (and holding its pipes)
+        # after the timeout is swallowed by the generic handler below.
+        if proc is not None:
+            try:
+                proc.kill()
+                proc.communicate()
+            except Exception:
+                pass
+        return None
     except Exception:
         return None
 
@@ -453,10 +494,13 @@ def _version_of(lib):
         lib.clang_getCString.argtypes = [CXString]
         lib.clang_disposeString.argtypes = [CXString]
         value = lib.clang_getClangVersion()
-        raw = lib.clang_getCString(value)
-        text = raw.decode("utf-8", "replace") if raw else u""
-        lib.clang_disposeString(value)
-        return text
+        try:
+            raw = lib.clang_getCString(value)
+            return raw.decode("utf-8", "replace") if raw else u""
+        finally:
+            # The CXString owns heap memory: dispose it even when the
+            # conversion above raises.
+            lib.clang_disposeString(value)
     except Exception:
         return u""
 
@@ -498,6 +542,8 @@ class SemanticEngine(object):
         self._pch_errors = {}
         # 最近一次成功构建的 PCH sig：周期清扫以此为准保留在用目录。
         self._pch_active_sig = None
+        # PCH 目录 mtime 刷新节流：sig -> 上次 touch 时刻。
+        self._pch_touched = {}
         # PCH 构建失败的指数退避：sig -> 连败次数 / 下次允许尝试的时刻。
         self._pch_fail_streak = {}
         self._pch_retry_after = {}
@@ -523,7 +569,9 @@ class SemanticEngine(object):
         ours = _version_tuple(self.version)
         theirs = _clangpp_version(self.clang_path) if self.clang_path else None
         if ours is None or theirs is None:
-            return True
+            # A driver whose version cannot be determined is not known to
+            # match: enabling PCH would spawn failing builds forever.
+            return False
         return ours[:2] == theirs[:2]
 
     # -- binding -----------------------------------------------------------
@@ -741,6 +789,26 @@ class SemanticEngine(object):
             merged.append("-resource-dir=" + self.resource_dir)
         return merged
 
+    _C_LIKE_EXTS = (".h", ".c")
+
+    def _language_args(self, filename, args):
+        """Keep libclang in C++ mode for .h/.c files when -std=c++ is set.
+
+        libclang picks the language from the extension: ``.h`` is a C header
+        and ``.c`` is C, so combining them with a C++ ``-std=`` flag is a
+        fatal driver error and every parse fails.  The plugin only ever
+        hosts C/C++ buffers, so stay in C++ mode unless the user passed an
+        explicit ``-x``.
+        """
+        if any(a == "-x" or a.startswith("-x") for a in args):
+            return args
+        ext = os.path.splitext(filename or "")[1].lower()
+        if ext not in self._C_LIKE_EXTS:
+            return args
+        if not any(a.startswith("-std=") and "++" in a for a in args):
+            return args
+        return list(args) + ["-x", "c++"]
+
     # -- PCH acceleration --------------------------------------------------
 
     def _pch_signature(self, args):
@@ -813,6 +881,14 @@ class SemanticEngine(object):
                     else:
                         i += 1
                     continue
+                if value in ("-M", "-MM", "-MD", "-MMD", "-MP", "-MG"):
+                    # Dependency-generation flags would make clang++ write
+                    # .d files next to the PCH (or to the wrong place).
+                    i += 1
+                    continue
+                if value in ("-MF", "-MT", "-MQ"):
+                    i += 2
+                    continue
                 cmd.append(value)
                 i += 1
             cmd += ["-x", "c++-header", hdr, "-o", tmp]
@@ -838,6 +914,10 @@ class SemanticEngine(object):
                 self._pch_active_sig = sig
                 self._pch_fail_streak.pop(sig, None)
                 self._pch_retry_after.pop(sig, None)
+                # A successful rebuild makes an earlier "incompatible PCH"
+                # verdict obsolete.
+                self._pch_disabled.discard(sig)
+                self._pch_errors.pop(sig, None)
                 self._sweep_pch(sig)
             else:
                 self._note_pch_failure(
@@ -848,21 +928,58 @@ class SemanticEngine(object):
                     pass
         except Exception as e:
             self._note_pch_failure(sig, str(e))
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
         finally:
             with self._pch_lock:
                 self._pch_building.discard(sig)
 
     def _sweep_pch(self, keep_sig):
+        """Delete only stale PCH directories.
+
+        The directory is shared by every Sublime window (one process per
+        window), so deleting everything except the current signature would
+        destroy another instance's valid PCH.  Only incomplete builds (no
+        ``.pch``) and directories untouched for ``_PCH_MAX_AGE`` are
+        removed; recent use refreshes the mtime (see ``_touch_pch``).
+        """
         try:
-            # 正在构建中的 sig 目录不能删：clang 正往里写 .tmp，
-            # 删了会让本次构建在 os.replace 时落空（下轮 miss 重建）。
-            building = getattr(self, "_pch_building", None) or ()
+            # Snapshot under the lock: a sig added right after an unlocked
+            # snapshot could have its directory deleted mid-build.
+            with self._pch_lock:
+                building = set(self._pch_building)
+            now = time.time()
             for name in os.listdir(self.pch_dir):
                 if name == keep_sig or name in building:
                     continue
                 path = os.path.join(self.pch_dir, name)
-                if os.path.isdir(path):
-                    shutil.rmtree(path, ignore_errors=True)
+                if not os.path.isdir(path):
+                    continue
+                pch = self._pch_paths(name)[2]
+                has_pch = os.path.isfile(pch)
+                try:
+                    stamp = os.path.getmtime(pch if has_pch else path)
+                except OSError:
+                    continue
+                if has_pch and now - stamp < _PCH_MAX_AGE:
+                    continue
+                shutil.rmtree(path, ignore_errors=True)
+        except OSError:
+            pass
+
+    def _touch_pch(self, sig):
+        """Refresh a PCH directory's mtime so other windows do not sweep it.
+
+        Throttled: a completion-time syscall on every hit is not worth it.
+        """
+        now = time.time()
+        if now - self._pch_touched.get(sig, 0.0) < 600.0:
+            return
+        self._pch_touched[sig] = now
+        try:
+            os.utime(self._pch_paths(sig)[2], None)
         except OSError:
             pass
 
@@ -879,7 +996,14 @@ class SemanticEngine(object):
             self._pch_building.add(sig)
         th = threading.Thread(target=self._build_pch, args=(args, sig))
         th.daemon = True
-        th.start()
+        try:
+            th.start()
+        except Exception as e:
+            # Thread creation failed: without the discard the signature
+            # would stay "building" forever and PCH would never be retried.
+            with self._pch_lock:
+                self._pch_building.discard(sig)
+            self._note_pch_failure(sig, str(e))
 
     def _effective_args(self, text, args):
         """Add the precompiled universal header when it is useful/ready."""
@@ -888,9 +1012,13 @@ class SemanticEngine(object):
             return merged
         sig = self._pch_signature(merged)
         if sig in self._pch_disabled:
-            return merged
+            if time.time() < self._pch_retry_after.get(sig, 0):
+                return merged
+            # Backoff expired: allow a rebuild attempt with the fresh PCH.
+            self._pch_disabled.discard(sig)
         if self._pch_ready(sig):
             self.stats["pch_hits"] += 1
+            self._touch_pch(sig)
             return merged + ["-include-pch", self._pch_paths(sig)[2]]
         self.stats["pch_misses"] += 1
         self._ensure_pch(merged, sig)
@@ -898,6 +1026,9 @@ class SemanticEngine(object):
 
     def pch_status(self):
         """Return a small dictionary for the host's engine-status panel."""
+        with self._pch_lock:
+            errors = list(self._pch_errors.values())
+            building = len(self._pch_building)
         return {
             "enabled": bool(self.enable_pch),
             "clang": self.clang_path,
@@ -905,9 +1036,8 @@ class SemanticEngine(object):
             "builds": self.stats.get("pch_builds", 0),
             "hits": self.stats.get("pch_hits", 0),
             "misses": self.stats.get("pch_misses", 0),
-            "building": len(self._pch_building),
-            "error": (sorted(self._pch_errors.values())[-1]
-                      if self._pch_errors else u""),
+            "building": building,
+            "error": errors[-1] if errors else u"",
         }
 
     def _store(self, key, entry):
@@ -915,6 +1045,16 @@ class SemanticEngine(object):
             try:
                 self._order.remove(key)
             except ValueError:
+                pass
+        previous = self._cache.get(key)
+        if previous is not None and previous is not entry and \
+                previous.get("tu") != entry.get("tu"):
+            # Overwriting an entry (e.g. the retry without PCH storing under
+            # the base key) must not leak the old translation unit: it is no
+            # longer reachable from the cache.
+            try:
+                self.clang_disposeTranslationUnit(previous["tu"])
+            except Exception:
                 pass
         self._cache[key] = entry
         self._order.append(key)
@@ -966,10 +1106,9 @@ class SemanticEngine(object):
     def _parse(self, text, filename=None, args=None, cache_key=None,
                options=None, allow_parse=True):
         filename = self._filename(filename)
-        effective = self._effective_args(text, args)
+        effective = self._language_args(
+            filename, self._effective_args(text, args))
         key = self._cache_key(filename, effective, cache_key)
-        entry = self._cache.get(key)
-        fname, contents, unsaved = self._unsaved(filename, text)
         if options is None:
             # DetailedPreprocessingRecord(0x01) 让 libclang 生成宏 cursor，
             # 否则 F12 跳转拿不到 #define 目标；不动 PCH 逻辑（自研
@@ -980,10 +1119,19 @@ class SemanticEngine(object):
                        CXTranslationUnit_IncludeBriefCommentsInCodeCompletion |
                        CXTranslationUnit_CreatePreambleOnFirstParse)
 
+        entry = self._cache.get(key)
         if entry is not None and entry["text"] == text:
+            # LRU: a cache hit is the most recently used entry, so it must
+            # not be evicted before colder ones.
+            try:
+                self._order.remove(key)
+                self._order.append(key)
+            except ValueError:
+                pass
             return entry["tu"]
         if not allow_parse:
             return None
+        fname, contents, unsaved = self._unsaved(filename, text)
         t0 = time.perf_counter()
         if entry is not None:
             # Incremental reparse: libclang keeps the preamble and only
@@ -1011,14 +1159,29 @@ class SemanticEngine(object):
         tu, err = self._create_tu(filename, parse_args, unsaved, options)
         if (err != 0 or not tu) and "-include-pch" in parse_args:
             # The cached PCH may be stale or built with incompatible
-            # language options.  Retry without it and stop using it for the
-            # rest of this session.
+            # language options.  Retry without it now, and stop using it
+            # for a while: drop the broken file so a rebuild can happen and
+            # re-enable it after the backoff window (never forever).
             base = self._strip_pch(parse_args)
-            self._pch_disabled.add(self._pch_signature(base))
+            sig = self._pch_signature(base)
+            self._pch_disabled.add(sig)
+            self._pch_retry_after.setdefault(sig, time.time() + 30)
+            try:
+                os.remove(self._pch_paths(sig)[2])
+            except OSError:
+                pass
             parse_args = base
             key = self._cache_key(filename, parse_args, cache_key)
             tu, err = self._create_tu(filename, parse_args, unsaved, options)
         if err != 0 or not tu:
+            if tu:
+                # libclang may return both an error code and a TU; it is
+                # unreachable from the cache, so dispose it instead of
+                # leaking the whole AST.
+                try:
+                    self.clang_disposeTranslationUnit(tu)
+                except Exception:
+                    pass
             raise SemanticError("libclang parse failed (error %d)" % err)
         entry = {"tu": tu, "text": text, "args": tuple(parse_args),
                  "filename": filename}
@@ -1055,6 +1218,9 @@ class SemanticEngine(object):
                             self.clang_Location_isFromMainFile(loc):
                         continue
                     info = self._location(loc)
+                    if info["col"] > 1:
+                        info["col"] = _char_column(
+                            text, info["line"], info["col"])
                     message = self._cxstring(
                         self.clang_getDiagnosticSpelling(diag))
                     if severity == CXDiagnostic_Note:
@@ -1285,9 +1451,17 @@ class SemanticEngine(object):
         Sublime's ``word_region.end()`` points just *after* the identifier,
         so the caller probes both the given offset and the preceding
         character.  Scores let a real reference beat the surrounding
-        statement cursor.
+        statement cursor.  Candidates whose spelling does not match the
+        identifier at the probe are rejected: otherwise F12 inside a string
+        literal jumps to the string itself and a keyword jumps to an
+        unrelated adjacent declaration.
         """
         char_offset = max(0, min(char_offset, len(text)))
+        start = char_offset
+        while start > 0 and (text[start - 1].isalnum() or
+                             text[start - 1] == "_"):
+            start -= 1
+        expected = text[start:char_offset]
         byte_offset = len(text[:char_offset].encode("utf-8"))
         loc = self.clang_getLocationForOffset(tu, file_ptr, byte_offset)
         cursor = self.clang_getCursor(tu, loc)
@@ -1297,9 +1471,11 @@ class SemanticEngine(object):
         referenced = self.clang_getCursorReferenced(cursor)
         if not self.clang_Cursor_isNull(referenced):
             return referenced, 3
+        spelling = self._cxstring(self.clang_getCursorSpelling(cursor))
+        if expected and spelling and spelling != expected:
+            return None, 0
         if self.clang_isDeclaration(kind):
             return cursor, 2
-        spelling = self._cxstring(self.clang_getCursorSpelling(cursor))
         if spelling:
             return cursor, 1
         return None, 0
@@ -1329,6 +1505,11 @@ class SemanticEngine(object):
                                  allow_parse=True):
         with self._lock:
             filename = self._filename(filename)
+            if offset > len(text):
+                # The caller may have truncated the buffer (F12 caps at
+                # 800 KB) while the offset still comes from the full view;
+                # probing past the text would return a bogus symbol.
+                return []
             if not allow_parse and not self.is_cached(
                     text, filename, args, cache_key):
                 return []
@@ -1358,12 +1539,12 @@ class SemanticEngine(object):
             if not self.clang_Cursor_isNull(definition):
                 target = definition
             self.stats["definitions"] += 1
-            info = self._cursor_info(target)
+            info = self._cursor_info(target, text)
             if info is None:
                 return []
             return [info]
 
-    def _cursor_info(self, cursor):
+    def _cursor_info(self, cursor, text=None):
         if self.clang_Cursor_isNull(cursor):
             return None
         kind = self.clang_getCursorKind(cursor)
@@ -1373,6 +1554,9 @@ class SemanticEngine(object):
         display = self._cxstring(
             self.clang_getCursorDisplayName(cursor)) or spelling
         loc = self._location(self.clang_getCursorLocation(cursor))
+        col = loc["col"]
+        if text and col > 1:
+            col = _char_column(text, loc["line"], col)
         code, _zh, _en = _CURSOR_KIND_LABELS.get(
             kind, ("u", u"符号", "symbol"))
         display = display or spelling or type_text
@@ -1389,7 +1573,7 @@ class SemanticEngine(object):
         return {
             "file": loc["file"],
             "line": loc["line"] or 1,
-            "col": max(loc["col"] - 1, 0),
+            "col": max(col - 1, 0),
             "offset": loc["offset"],
             "label": label,
             "preview": preview,
@@ -1457,6 +1641,10 @@ def _start_pch_sweep():
         # Reschedule
         t = threading.Timer(1800, _periodic_pch_sweep)
         t.daemon = True
+        if gen != _PCH_SWEEP_GEN:
+            # A newer chain started while this callback ran: do not
+            # overwrite its timer handle.
+            return
         _PCH_SWEEP_TIMER = t
         t.start()
 
@@ -1477,7 +1665,10 @@ def engine(path=None, clang_path=None, enable_pch=True, args=None,
     sig = (path or "", clang_path or "", bool(enable_pch),
            tuple(args or []), resource_dir or "")
     with _ENGINE_LOCK:
-        if _ENGINE is not None and sig == _ENGINE_SIG:
+        # A closed engine (the host can close it when switching to pure
+        # builtin mode) must not be handed out again: every parse on it
+        # would raise "semantic engine is closed" forever.
+        if _ENGINE is not None and sig == _ENGINE_SIG and _ENGINE._index:
             return _ENGINE
         if _ENGINE is not None:
             _stop_pch_sweep()  # 旧引擎的清扫链随之终止，不随重建累积
@@ -1495,6 +1686,25 @@ def engine(path=None, clang_path=None, enable_pch=True, args=None,
         if _ENGINE.enable_pch:
             _start_pch_sweep()
         return _ENGINE
+
+
+def release():
+    """Close the shared engine and stop its background work.
+
+    Unlike ``SemanticEngine.close`` this also clears the module singleton,
+    so a later ``engine()`` call creates a fresh instance, and it stops the
+    periodic PCH sweep chain.  Called by the host when the user switches to
+    the pure builtin completion mode.
+    """
+    global _ENGINE, _ENGINE_PATH, _ENGINE_SIG
+    with _ENGINE_LOCK:
+        _stop_pch_sweep()
+        eng = _ENGINE
+        _ENGINE = None
+        _ENGINE_PATH = None
+        _ENGINE_SIG = None
+    if eng is not None:
+        eng.close()
 
 
 def available(path=None):

@@ -708,6 +708,13 @@ HEADERS = [
     "ext/pb_ds/assoc_container.hpp", "ext/pb_ds/tree_policy.hpp",
     "ext/pb_ds/priority_queue.hpp",
     "ext/rope", "ext/numeric", "sys/types.h",
+    # Standard headers referenced by STD_SYMBOL_HEADER but missing here:
+    # include completion used to offer no candidate for e.g. <optional>.
+    "any", "atomic", "condition_variable", "exception",
+    "ext/pb_ds/trie_policy.hpp", "forward_list", "future",
+    "initializer_list", "ios", "mutex", "optional", "ratio",
+    "shared_mutex", "stdexcept", "thread", "type_traits", "valarray",
+    "variant",
 ]
 
 # #include 补全的说明文字（英文，详情面板展示）。

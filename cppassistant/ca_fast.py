@@ -151,7 +151,7 @@ class Analysis(object):
         "comment_ranges", "line_starts", "line_states", "lex_ms", "parse_ms",
         "total_ms", "completion_cache", "text_len", "incremental",
         "reused_tokens", "auto_types", "parser_checkpoint", "macros",
-        "macro_events", "basic_problems",
+        "macro_events", "basic_problems", "array_bounds",
     )
 
     def __init__(self):
@@ -184,6 +184,9 @@ class Analysis(object):
         # Memoised basic_checks output for this exact revision: the check
         # pipeline runs on every keystroke and must not re-derive it.
         self.basic_problems = None
+        # Array-bounds diagnostics of this revision: an incremental edit
+        # keeps the prefix entries instead of rechecking every subscript.
+        self.array_bounds = []
         # Structured #define metadata used by type/member completion.
         self.macros = {}
         # Define/undef intervals (see _Parser.macro_events).
@@ -310,6 +313,7 @@ _NORMAL_STATE = (0, None, 0, 0)  # mode, raw terminator, start line, start col
 _COMMENT_STATE = 1
 _RAW_STATE = 2
 _PP_STATE = 3   # a continuation line of a multi-line preprocessor directive
+_QUOTED_STATE = 4  # a continuation line of a backslash-continued string/char
 
 _LINE_SPLIT_RE = re.compile(r"\r\n|\r|\n")
 
@@ -451,23 +455,53 @@ def _lex(text, offset, line, col, state, states, comment_ranges=None):
             continue
 
         if ch in " \t\r\f\v":
-            i += 1
-            cl += 1
+            # Consume the whole whitespace run: the old code re-entered the
+            # main loop (with all its checks) once per character.
+            j = i + 1
+            while j < n and text[j] in " \t\r\f\v":
+                j += 1
+            cl += j - i
+            i = j
             continue
 
         # Comments -----------------------------------------------------
         if ch == "/" and i + 1 < n:
             nxt = text[i + 1]
             if nxt == "/":
-                j = text.find("\n", i)
-                if j == -1:
+                # A trailing backslash splices the next line into this
+                # comment (C++ translation phase 2), so scan to the first
+                # newline that is not escaped.
+                j = i
+                while True:
+                    nl = text.find("\n", j)
+                    if nl < 0:
+                        j = n
+                        break
+                    k = nl - 1
+                    while k >= i and text[k] in " \t\r":
+                        k -= 1
+                    if k >= i and text[k] == "\\":
+                        j = nl + 1
+                        continue
+                    j = nl
+                    break
+                if j == n:
                     comment_ranges.append((i, n + 1))
-                    j = n
                 else:
                     # Include the newline so a caret at the end of the
                     # comment still counts as being inside it.
                     comment_ranges.append((i, j + 1))
-                cl += j - i
+                # Keep line/column and per-line states correct when the
+                # comment crossed lines: an incremental re-lex must rewind
+                # to the comment start, exactly like block comments.
+                crossed = text.count("\n", i, j)
+                if crossed:
+                    for k in range(1, crossed + 1):
+                        states[ln + k] = (_COMMENT_STATE, None, ln, cl)
+                    ln += crossed
+                    cl = j - (text.rfind("\n", i, j) + 1)
+                else:
+                    cl += j - i
                 i = j
                 at_line_start = False
                 continue
@@ -508,19 +542,22 @@ def _lex(text, offset, line, col, state, states, comment_ranges=None):
             j = i
             l2 = ln
             while j < n:
-                if text[j] == "\n":
-                    k = j - 1
-                    while k >= start and text[k] in " \t\r":
-                        k -= 1
-                    if k >= start and text[k] == "\\":
-                        l2 += 1
-                        # 续行属于多行指令：记成非 0 状态并带上指令首行，
-                        # 增量重析才能像块注释一样回溯到 # 行整体重词法。
-                        states[l2] = (_PP_STATE, None, start_line, start_col)
-                        j += 1
-                        continue
+                nl = text.find("\n", j)
+                if nl < 0:
+                    j = n
                     break
-                j += 1
+                k = nl - 1
+                while k >= start and text[k] in " \t\r":
+                    k -= 1
+                if k >= start and text[k] == "\\":
+                    l2 += 1
+                    # 续行属于多行指令：记成非 0 状态并带上指令首行，
+                    # 增量重析才能像块注释一样回溯到 # 行整体重词法。
+                    states[l2] = (_PP_STATE, None, start_line, start_col)
+                    j = nl + 1
+                    continue
+                j = nl
+                break
             segment = text[start:j]
             nl = segment.count("\n")
             if nl:
@@ -549,6 +586,13 @@ def _lex(text, offset, line, col, state, states, comment_ranges=None):
                           u"字符常量缺少结尾单引号", "unterminated-char")
             tokens.append(Token("str" if quote == '"' else "chr",
                                 i, end, start_line + 1, start_col))
+            if ln2 > start_line:
+                # A backslash-continued literal spans lines: record the
+                # lexer state for every continuation line so an incremental
+                # re-lex rewinds to the literal start instead of resuming
+                # inside it (which produced bogus tokens and diagnostics).
+                for k in range(start_line + 1, ln2 + 1):
+                    states[k] = (_QUOTED_STATE, None, start_line, start_col)
             ln, cl = ln2, cl2
             i = end
             at_line_start = False
@@ -587,6 +631,12 @@ def _lex(text, offset, line, col, state, states, comment_ranges=None):
                               u"字符串缺少结尾双引号", "unterminated-string")
                     tokens.append(Token("str", i, end, start_line + 1,
                                         start_col))
+                    if ln2 > start_line:
+                        # Same continuation-line bookkeeping as the plain
+                        # string branch above.
+                        for k in range(start_line + 1, ln2 + 1):
+                            states[k] = (_QUOTED_STATE, None, start_line,
+                                         start_col)
                     ln, cl = ln2, cl2
                     i = end
                 at_line_start = False
@@ -656,19 +706,38 @@ def _lex(text, offset, line, col, state, states, comment_ranges=None):
 # Bracket diagnostics (operates on the final token list)
 # ---------------------------------------------------------------------------
 
-def _bracket_diags(text, tokens):
+def _bracket_scan(text, tokens):
+    """One pass over the tokens: bracket diagnostics + matched-pair map.
+
+    The parser needs ``match`` for subscripts/argument lists while the
+    diagnostic tier needs the imbalance report; computing both in a single
+    loop avoids a second full scan per keystroke.
+    """
     diags = []
     stack = []
+    match = {}
+    mstack = []
     pairs = {")": "(", "]": "[", "}": "{"}
     closer_name = {")": "')'", "]": "']'", "}": "'}'"}
     opener_name = {"(": "')'", "[": "']'", "{": "'}'"}
     for idx, tok in enumerate(tokens):
         if tok.kind != "op":
             continue
-        s = text[tok.start:tok.end]
-        if s in "([{":
-            stack.append((s, tok))
-        elif s in ")]}":
+        # Only the first character decides whether this is a bracket; most
+        # operator tokens are single characters, so the slice is wasted.
+        ch = text[tok.start]
+        if ch == "(" or ch == "[" or ch == "{":
+            stack.append((ch, tok))
+            mstack.append((ch, idx))
+        elif ch == ")" or ch == "]" or ch == "}":
+            s = ch
+            # Matched-pair map: only an exact top-of-stack match pairs, so
+            # a mismatched closer cannot steal an opener from a later pair.
+            if mstack and mstack[-1][0] == pairs[s]:
+                _, j = mstack.pop()
+                match[idx] = j
+                match[j] = idx
+            # Diagnostics: recover from mismatches like a compiler does.
             if stack and stack[-1][0] == pairs[s]:
                 stack.pop()
                 continue
@@ -697,7 +766,11 @@ def _bracket_diags(text, tokens):
               u"Unclosed bracket: missing matching %s" % opener_name[oc],
               u"括号未闭合：缺少对应的 %s" % opener_name[oc],
               "unclosed-bracket")
-    return diags
+    return diags, match
+
+
+def _bracket_diags(text, tokens):
+    return _bracket_scan(text, tokens)[0]
 
 
 _ARRAY_INDEX_RE = re.compile(
@@ -828,6 +901,10 @@ def _unevaluated_brackets(tokens, text):
     ``(`` directly after an unevaluated keyword and inherited by every
     bracket nested inside it.
     """
+    # Most buffers contain none of these keywords at all: a C-level
+    # substring scan then skips the whole per-token pass.
+    if not any(kw in text for kw in _UNEVALUATED_KEYWORDS):
+        return set()
     out = set()
     stack = []
     for idx, tok in enumerate(tokens):
@@ -871,8 +948,13 @@ def _is_unary_amp(tokens, text, amp_idx):
         "<=", ">=", "->", "::")
 
 
-def _array_bounds_diags(text, tokens, parser):
-    """Check for constant-index out-of-bounds array access."""
+def _array_bounds_diags(text, tokens, parser, start_index=0):
+    """Check for constant-index out-of-bounds array access.
+
+    ``start_index`` lets an incremental re-analysis skip the unchanged
+    prefix: diagnostics for earlier tokens cannot be affected by a later
+    edit, so only the statement containing the edit onwards is rechecked.
+    """
     diags = []
     decl_brackets = getattr(parser, "array_decl_brackets", None) or ()
     # Macro-as-size lookups honour ``#undef`` region liveness: the parser's
@@ -883,7 +965,8 @@ def _array_bounds_diags(text, tokens, parser):
     handled = set()
     uneval = _unevaluated_brackets(tokens, text)
 
-    for idx, tok in enumerate(tokens):
+    for idx in range(max(0, start_index), len(tokens)):
+        tok = tokens[idx]
         if idx in handled or idx in decl_brackets:
             continue
         if tok.kind != "op":
@@ -1024,26 +1107,40 @@ def _pp_diags(text, tokens):
 # ---------------------------------------------------------------------------
 
 def _clone_scope(scope, memo):
-    """Copy a Scope (and everything reachable from it) using ``memo``.
+    """Copy a Scope using ``memo``; closed scopes are shared, not copied.
 
     A hand-written clone is dramatically cheaper than ``copy.deepcopy`` on
     the thousands of small ``__slots__`` objects in a parser snapshot, while
     the memo keeps shared references (global scope, symbol scopes, type
     scopes, token scopes) aliased exactly as in the original graph.
+
+    A scope that has been popped from the parser stack (``close_index``
+    set) is immutable: its end offset is final, its symbols' end offsets are
+    finalized when it closes (see ``_build``), and new symbols/scopes are
+    only ever added to scopes that are still open.  The snapshot can
+    therefore share it instead of deep-copying the whole prefix graph --
+    only the handful of open scopes on the stack need real copies.
     """
     key = id(scope)
     hit = memo.get(key)
     if hit is not None:
         return hit
+    if scope.close_index >= 0:
+        memo[key] = scope
+        return scope
     new = Scope(scope.kind, scope.name, scope.start, scope.end, None)
     memo[key] = new
     new.parent = _clone_scope(scope.parent, memo) if \
         scope.parent is not None else None
-    new.children = [_clone_scope(c, memo) for c in scope.children]
-    new.symbols = [_clone_symbol(s, memo) for s in scope.symbols]
+    # Inline the shareability check: a closed child/symbol is returned
+    # as-is by the recursive helpers, but the call overhead itself is the
+    # dominant cost when thousands of them are already immutable.
+    new.children = [c if c.close_index >= 0 else _clone_scope(c, memo)
+                    for c in scope.children]
+    new.symbols = [_maybe_clone_symbol(s, memo) for s in scope.symbols]
     by_name = {}
     for name, syms in scope.by_name.items():
-        by_name[name] = [_clone_symbol(s, memo) for s in syms]
+        by_name[name] = [_maybe_clone_symbol(s, memo) for s in syms]
     new.by_name = by_name
     new.open_index = scope.open_index
     new.close_index = scope.close_index
@@ -1051,11 +1148,29 @@ def _clone_scope(scope, memo):
     return new
 
 
+def _symbol_is_shared(sym):
+    """True when a symbol can be shared by a snapshot (see _clone_symbol)."""
+    return (sym.scope is not None and sym.scope.close_index >= 0 and
+            (sym.target_scope is None or
+             sym.target_scope.close_index >= 0))
+
+
+def _maybe_clone_symbol(sym, memo):
+    if _symbol_is_shared(sym):
+        return sym
+    return _clone_symbol(sym, memo)
+
+
 def _clone_symbol(sym, memo):
     key = id(sym)
     hit = memo.get(key)
     if hit is not None:
         return hit
+    if _symbol_is_shared(sym):
+        # Same immutability argument as _clone_scope: a symbol living in a
+        # closed scope cannot change any more.
+        memo[key] = sym
+        return sym
     new = Symbol(sym.name, sym.kind, sym.type, sym.signature, sym.offset,
                  sym.name_offset, sym.line, sym.col, None, sym.is_definition,
                  None, None, sym.end_offset, sym.array_size, sym.array_sizes)
@@ -1084,12 +1199,17 @@ def _clone_macro(macro):
 class _Parser(object):
     """Tolerant structural parser over the FastEngine token stream."""
 
-    def __init__(self, text, tokens, line_starts):
+    def __init__(self, text, tokens, line_starts, match=None):
         self.text = text
         self.tokens = tokens
         self.n = len(tokens)
         self.line_starts = line_starts
-        self.match = {}
+        # Token spelling, sliced once: the parser asks for it hundreds of
+        # thousands of times per full parse, and each slice allocates.
+        self._tok_text = [text[t.start:t.end] for t in tokens]
+        # Matched bracket pairs; the caller already has them from the lexer
+        # tier's single _bracket_scan pass on the full path.
+        self.match = match if match is not None else {}
         self.array_decl_brackets = set()
         self.token_scope = [None] * self.n
         self.scopes = []
@@ -1115,14 +1235,20 @@ class _Parser(object):
         self.using_std = False
         self.diags = []
         self._pp_if_stack = []
+        # A type definition can be followed by declarators in the same
+        # statement (`struct P { ... } p;`): the stack remembers the open
+        # type scope + its statement start, and `_pending_type` carries the
+        # just-closed one to the terminating ';'.
+        self._type_ctx_stack = []
+        self._pending_type = None
         self.checkpoint = None
-        self._compute_matches()
+        if match is None:
+            self._compute_matches()
 
     # -- small helpers -----------------------------------------------------
 
     def _text(self, idx):
-        tok = self.tokens[idx]
-        return self.text[tok.start:tok.end]
+        return self._tok_text[idx]
 
     def _alias_map(self):
         if self._alias_cache is not None:
@@ -1316,14 +1442,16 @@ class _Parser(object):
         memo = {}
         global_scope = _clone_scope(self.global_scope, memo)
         new_stack = tuple(_clone_scope(s, memo) for s in stack)
-        new_scopes = [_clone_scope(s, memo) for s in self.scopes]
-        new_symbols = [_clone_symbol(s, memo) for s in self.symbols]
+        new_scopes = [s if s.close_index >= 0 else _clone_scope(s, memo)
+                      for s in self.scopes]
+        new_symbols = [_maybe_clone_symbol(s, memo) for s in self.symbols]
         new_by_name = {}
         for name, syms in self.by_name.items():
-            new_by_name[name] = [_clone_symbol(s, memo) for s in syms]
+            new_by_name[name] = [_maybe_clone_symbol(s, memo) for s in syms]
         new_type_scopes = {}
         for name, sc in self.type_scopes.items():
-            new_type_scopes[name] = _clone_scope(sc, memo)
+            new_type_scopes[name] = (sc if sc.close_index >= 0
+                                     else _clone_scope(sc, memo))
         # ``token_scope`` is a flat list of Scope references that ``_build``
         # only ever *replaces* by index (``self.token_scope[i] = ...``); no
         # entry is mutated in place.  ``from_checkpoint`` copies the list
@@ -1374,17 +1502,23 @@ class _Parser(object):
             "array_decl_brackets": set(self.array_decl_brackets),
             "token_scope": new_token_scope,
             "pp_if_stack": list(self._pp_if_stack),
+            "type_ctx_stack": [(_clone_scope(sc, memo), hdr)
+                               for (sc, hdr) in self._type_ctx_stack],
+            "pending_type": ((_clone_scope(self._pending_type[0], memo),
+                              self._pending_type[1])
+                             if self._pending_type is not None else None),
         }
 
     @classmethod
-    def from_checkpoint(cls, text, tokens, line_starts, cp):
+    def from_checkpoint(cls, text, tokens, line_starts, cp, match=None):
         """Create a parser initialised from a captured prefix snapshot."""
         p = cls.__new__(cls)
         p.text = text
         p.tokens = tokens
         p.n = len(tokens)
         p.line_starts = line_starts
-        p.match = {}
+        p._tok_text = [text[t.start:t.end] for t in tokens]
+        p.match = match if match is not None else {}
         p.checkpoint = None
         p.array_decl_brackets = cp["array_decl_brackets"]
         prefix_scope = cp["token_scope"]
@@ -1408,9 +1542,12 @@ class _Parser(object):
         p.using_std = cp["using_std"]
         p.diags = cp["diags"]
         p._pp_if_stack = cp["pp_if_stack"]
-        # Bracket pairs are cheap to recompute and depend on the *new* token
-        # stream (matches spanning the edit boundary may have changed).
-        p._compute_matches()
+        p._type_ctx_stack = list(cp.get("type_ctx_stack") or [])
+        p._pending_type = cp.get("pending_type") or None
+        # Bracket pairs come from the caller's fresh full scan when given
+        # (matches spanning the edit boundary may have changed).
+        if match is None:
+            p._compute_matches()
         return p, cp["stack"], cp["stmt_start"], cp["paren_depth"], cp["index"]
 
     def _build(self, i, stack, stmt_start, paren_depth, capture_at=None):
@@ -1436,6 +1573,12 @@ class _Parser(object):
 
             if s == "{":
                 child = self._open_brace(i, stmt_start, scope)
+                if child.kind in ("type", "enum"):
+                    self._type_ctx_stack.append((child, stmt_start))
+                elif child.kind != "initializer":
+                    # A real block (function, control, namespace...) ends
+                    # the "declarators after a type body" window.
+                    self._pending_type = None
                 if child.kind == "initializer":
                     self.token_scope[i] = active
                     stack.append(child)
@@ -1451,11 +1594,24 @@ class _Parser(object):
                     closed = stack.pop()
                     closed.end = tok.end
                     closed.close_index = i
+                    # Finalize the end offset of every symbol in the closed
+                    # scope now: checkpoints share closed scopes, so the
+                    # end-of-build pass must never mutate them afterwards.
+                    for sym in closed.symbols:
+                        if sym.end_offset is None:
+                            sym.end_offset = closed.end
                     if closed.kind == "initializer":
                         self.token_scope[i] = self._active_scope(stack[-1])
                     else:
                         self.token_scope[i] = stack[-1]
                         stmt_start = i + 1
+                        if closed.kind in ("type", "enum") and \
+                                self._type_ctx_stack and \
+                                self._type_ctx_stack[-1][0] is closed:
+                            header_start = self._type_ctx_stack.pop()[1]
+                            self._pending_type = (closed, header_start)
+                        else:
+                            self._pending_type = None
                 else:
                     self.token_scope[i] = self.global_scope
                 i += 1
@@ -1482,7 +1638,11 @@ class _Parser(object):
 
             if s == ";" and paren_depth == 0:
                 if i > stmt_start:
-                    self._parse_statement(stmt_start, i, active)
+                    if self._pending_type is not None:
+                        self._parse_after_type(stmt_start, i, active)
+                    else:
+                        self._parse_statement(stmt_start, i, active)
+                self._pending_type = None
                 stmt_start = i + 1
                 self.token_scope[i] = active
                 i += 1
@@ -1654,9 +1814,21 @@ class _Parser(object):
     def _find_function_header(self, start, brace):
         # A constructor initializer list starts after a top-level ':'.  The
         # real parameter list is before it, so ignore later parentheses.
+        # One incremental depth scan over the header: the old
+        # _top_level_at(start, k) per ':' was O(header^2), which dominated
+        # brace handling on long signatures.  '::' is scope, not a
+        # constructor colon.
         limit = brace
+        depth = 0
         for k in range(start, brace):
-            if self._text(k) == ":" and self._top_level_at(start, k):
+            s = self._text(k)
+            if s in ("(", "[", "{"):
+                depth += 1
+            elif s in (")", "]", "}"):
+                depth = max(0, depth - 1)
+            elif s == ":" and depth == 0 and \
+                    (k == start or self._text(k - 1) != ":") and \
+                    (k + 1 >= brace or self._text(k + 1) != ":"):
                 limit = k
                 break
         brace = limit
@@ -2136,7 +2308,7 @@ class _Parser(object):
                         active.is_function):
                     return
 
-        base_type = " ".join(texts[:type_start - start + 1])
+        base_type = None
 
         # Structured binding: auto [a, b] = ...
         if first == "auto":
@@ -2210,46 +2382,18 @@ class _Parser(object):
             if not name or name in KEYWORDS:
                 continue
             type_parts = [self._text(k) for k in range(seg_start, name_idx)]
-            if a > type_start:
+            if a > type_start and base_type:
                 type_parts.insert(0, base_type)
             type_text = " ".join(type_parts).strip()
+            if base_type is None:
+                # Full type of the first declarator (qualifiers and template
+                # args included): later declarators reuse it verbatim.
+                # `std::vector<int> a, b;` used to type b as just `std`.
+                base_type = type_text
             tok = self.tokens[name_idx]
 
             # Detect array dimensions: check for [size] pairs after the name.
-            array_size = None
-            array_sizes = None
-            if name_idx + 1 < cut and self._text(name_idx + 1) == "[":
-                sizes = []
-                bracket_pos = name_idx + 1
-                while bracket_pos < cut and self._text(bracket_pos) == "[":
-                    close_bracket = self.match.get(bracket_pos)
-                    if close_bracket is None or close_bracket >= cut:
-                        break
-                    size_expr = "".join(
-                        self._text(k)
-                        for k in range(bracket_pos + 1, close_bracket)).strip()
-                    size_val = _parse_int_literal(size_expr)
-                    if size_val is None:
-                        # A macro size counts only while its definition is
-                        # still active at this bracket (``#undef`` ends it
-                        # even though the dict keeps the entry).
-                        size_at = self.tokens[bracket_pos].start
-                        expanded = _expand_int_macro(
-                            size_expr, self.macros,
-                            active=lambda name, at=size_at:
-                                self._active_macro(name, at))
-                        if expanded is not None:
-                            size_val = _parse_int_literal(expanded)
-                    if size_val is not None and size_val < 0:
-                        size_val = None
-                    sizes.append(size_val)
-                    # Remember every declarator bracket so the bounds checker
-                    # does not treat ``a[10]`` in ``int a[10];`` as an access.
-                    self.array_decl_brackets.add(bracket_pos)
-                    bracket_pos = close_bracket + 1
-                if sizes:
-                    array_sizes = sizes
-                    array_size = sizes[0]
+            array_size, array_sizes = self._decl_array_info(name_idx, cut)
 
             self._add_symbol(
                 scope, name,
@@ -2257,6 +2401,119 @@ class _Parser(object):
                 type_text, (type_text + " " + name).strip(), tok.start,
                 tok.start, tok.line, tok.col, False, array_size=array_size,
                 array_sizes=array_sizes)
+
+    def _decl_array_info(self, name_idx, cut):
+        """Array dimensions declared after ``name_idx`` (up to ``cut``)."""
+        array_size = None
+        array_sizes = None
+        if name_idx + 1 < cut and self._text(name_idx + 1) == "[":
+            sizes = []
+            bracket_pos = name_idx + 1
+            while bracket_pos < cut and self._text(bracket_pos) == "[":
+                close_bracket = self.match.get(bracket_pos)
+                if close_bracket is None or close_bracket >= cut:
+                    break
+                size_expr = "".join(
+                    self._text(k)
+                    for k in range(bracket_pos + 1, close_bracket)).strip()
+                size_val = _parse_int_literal(size_expr)
+                if size_val is None:
+                    # A macro size counts only while its definition is
+                    # still active at this bracket (``#undef`` ends it
+                    # even though the dict keeps the entry).
+                    size_at = self.tokens[bracket_pos].start
+                    expanded = _expand_int_macro(
+                        size_expr, self.macros,
+                        active=lambda name, at=size_at:
+                            self._active_macro(name, at))
+                    if expanded is not None:
+                        size_val = _parse_int_literal(expanded)
+                if size_val is not None and size_val < 0:
+                    size_val = None
+                sizes.append(size_val)
+                # Remember every declarator bracket so the bounds checker
+                # does not treat ``a[10]`` in ``int a[10];`` as an access.
+                self.array_decl_brackets.add(bracket_pos)
+                bracket_pos = close_bracket + 1
+            if sizes:
+                array_sizes = sizes
+                array_size = sizes[0]
+        return array_size, array_sizes
+
+    def _parse_after_type(self, start, end, scope):
+        """Declarators that follow a just-closed type body.
+
+        ``struct P { int x; } p;`` and ``struct Node { ... } tr[N];`` lose
+        ``p``/``tr`` entirely when the ``}`` resets the statement: the
+        declarator list is parsed on its own and has no type to start from.
+        The closed type scope is remembered instead, so these names get the
+        real type (member completion works) and a typedef gets an alias
+        that still points at the anonymous type scope.
+        """
+        info = self._pending_type
+        if info is None:
+            return
+        type_scope, header_start = info
+        scope = self._active_scope(scope)
+        if header_start < len(self.tokens) and \
+                self._text(header_start) == "typedef":
+            # `typedef struct { ... } P;`: the trailing name becomes the
+            # type name and resolves to the anonymous type scope.
+            name_idx = -1
+            for k in range(end - 1, start - 1, -1):
+                if self.tokens[k].kind == "id" and \
+                        self._text(k) not in KEYWORDS:
+                    name_idx = k
+                    break
+            if name_idx < 0:
+                return
+            name = self._text(name_idx)
+            tok = self.tokens[name_idx]
+            self.type_names.add(name)
+            self._add_symbol(scope, name, "type", "typedef",
+                             "typedef %s %s" % (type_scope.name or "struct",
+                                               name),
+                             tok.start, tok.start, tok.line, tok.col,
+                             False, target_scope=type_scope)
+            return
+        type_name = type_scope.name
+        if not type_name:
+            return
+        for (a, b) in self._split_top_level(start, end, (",",)):
+            cut = b
+            for (_x, y) in self._split_top_level(a, b, ("=", "{")):
+                if y < b:
+                    cut = y
+                    break
+            if cut <= a:
+                continue
+            # Function declarators (`struct P make();`) are left to the
+            # normal prototype path instead of being typed as variables.
+            if any(self._text(k) == "(" for k in range(a, cut)):
+                continue
+            name_idx = -1
+            for k in range(cut - 1, a - 1, -1):
+                tok = self.tokens[k]
+                if tok.kind != "id":
+                    continue
+                word = self._text(k)
+                if word in self.type_names or word in KEYWORDS:
+                    continue
+                if self._inside_brackets(k, a, cut):
+                    continue
+                name_idx = k
+                break
+            if name_idx < 0:
+                continue
+            name = self._text(name_idx)
+            array_size, array_sizes = self._decl_array_info(name_idx, cut)
+            tok = self.tokens[name_idx]
+            self._add_symbol(
+                scope, name,
+                "member variable" if scope.kind == "type" else "variable",
+                type_name, (type_name + " " + name).strip(), tok.start,
+                tok.start, tok.line, tok.col, False,
+                array_size=array_size, array_sizes=array_sizes)
 
     def _parse_control(self, i, scope):
         if i + 1 >= self.n or self._text(i + 1) != "(":
@@ -2478,6 +2735,41 @@ def _line_text(text, starts, idx):
     a = starts[idx]
     b = starts[idx + 1] if idx + 1 < len(starts) else len(text)
     return text[a:b]
+
+
+def _common_prefix_len(a, b):
+    """Length of the common prefix of two strings using C-level slices.
+
+    A character loop over a 400 KB buffer costs tens of milliseconds; slice
+    equality is a memcmp in C, so exponential search + binary search finds
+    the length in O(log n) comparisons (O(n) bytes compared in total for the
+    doubling part).
+    """
+    hi = min(len(a), len(b))
+    lo = 0
+    step = 1
+    while step <= hi and a[:step] == b[:step]:
+        lo = step
+        step *= 2
+    hi = min(step, hi)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if a[:mid] == b[:mid]:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+
+
+def _statement_start_index(tokens, text, index):
+    """First token index of the statement containing ``index``."""
+    j = max(0, min(index, len(tokens)))
+    while j > 0:
+        prev = tokens[j - 1]
+        if prev.kind == "op" and text[prev.start:prev.end] in (";", "{", "}"):
+            break
+        j -= 1
+    return j
 
 
 def _strip_type(type_text):
@@ -2851,8 +3143,8 @@ class FastEngine(object):
         tokens, lex_diags, comments = _lex(
             text, 0, 0, 0, _NORMAL_STATE, states, comments)
         t1 = time.perf_counter()
-        bracket = _bracket_diags(text, tokens)
-        parser = _Parser(text, tokens, starts)
+        bracket, bracket_match = _bracket_scan(text, tokens)
+        parser = _Parser(text, tokens, starts, match=bracket_match)
         parser.build(capture_at=capture_at)
         t2 = time.perf_counter()
         a = Analysis()
@@ -2868,6 +3160,7 @@ class FastEngine(object):
         a.lex_diags = lex_diags
         # Array bounds checking
         array_bounds = _array_bounds_diags(text, tokens, parser)
+        a.array_bounds = array_bounds
         a.diags = sorted(lex_diags + bracket + parser.diags + array_bounds,
                          key=lambda d: (d.offset, d.line, d.col))
         a.scopes = parser.scopes
@@ -2895,7 +3188,16 @@ class FastEngine(object):
         old_lines = len(old_starts)
         new_lines = len(new_starts)
 
-        first = 0
+        # Fast first-difference line search: a character-level common
+        # prefix (C-level slice comparisons) bounds the line index, then the
+        # exact line comparison runs at most a couple of times.  The old
+        # line-by-line loop cost ~40ms on a 400KB buffer.
+        common = _common_prefix_len(old.text, text)
+        first = bisect.bisect_right(old_starts, common) - 1
+        if first < 0:
+            first = 0
+        if first > new_lines:
+            first = new_lines
         while first < old_lines and first < new_lines:
             if _line_text(old.text, old_starts, first) != \
                     _line_text(text, new_starts, first):
@@ -2946,21 +3248,30 @@ class FastEngine(object):
         lex_diags = kept_lex + new_diags
         comments = kept_comments + new_comments
         kept_count = len(kept_tokens)
-        bracket = _bracket_diags(text, tokens)
+        bracket, bracket_match = _bracket_scan(text, tokens)
 
         # Resume the parser from the previous analysis' prefix snapshot when
-        # the edit starts at the very same token boundary.  Consecutive
-        # keystrokes at one cursor almost always do, so only the handful of
-        # tokens after the edit get re-parsed.  A snapshot is always captured
-        # at this boundary so the next keystroke can resume again.
+        # it lies at or before the edit boundary: every token between the
+        # snapshot and the boundary is byte-identical prefix text, so
+        # re-parsing them is cheap and still correct.  Consecutive keystrokes
+        # at one cursor almost always resume from the exact boundary.  A
+        # snapshot is always captured at the boundary so the next keystroke
+        # can resume again.
         cp = getattr(old, "parser_checkpoint", None)
-        if cp is not None and cp["index"] == kept_count:
+        if cp is not None and not cp.get("used") and \
+                cp["index"] <= kept_count:
+            # A checkpoint is a one-shot snapshot: resuming mutates the
+            # open scopes it hands to the parser, so a second consumer
+            # (e.g. the completion and instant-check paths sharing one
+            # Analysis) must fall back to a full parse instead.
+            cp["used"] = True
             parser, stack, stmt_start, paren_depth, resume_at = \
-                _Parser.from_checkpoint(text, tokens, new_starts, cp)
+                _Parser.from_checkpoint(text, tokens, new_starts, cp,
+                                        match=bracket_match)
             parser.build_from(resume_at, stack, stmt_start, paren_depth,
-                              capture_at=resume_at)
+                              capture_at=kept_count)
         else:
-            parser = _Parser(text, tokens, new_starts)
+            parser = _Parser(text, tokens, new_starts, match=bracket_match)
             parser.build(capture_at=kept_count)
         t1 = time.perf_counter()
 
@@ -2983,8 +3294,15 @@ class FastEngine(object):
         a.line_states = states
         a.comment_ranges = comments
         a.lex_diags = lex_diags
-        # Array bounds checking
-        array_bounds = _array_bounds_diags(text, tokens, parser)
+        # Array bounds checking: recheck only the statement containing the
+        # edit onwards; earlier subscripts cannot be affected by later text.
+        base_index = _statement_start_index(tokens, text, kept_count)
+        base_offset = (tokens[base_index].start
+                       if base_index < len(tokens) else len(text))
+        kept_bounds = [d for d in old.array_bounds if d.offset < base_offset]
+        array_bounds = kept_bounds + _array_bounds_diags(
+            text, tokens, parser, start_index=base_index)
+        a.array_bounds = array_bounds
         a.diags = sorted(lex_diags + bracket + parser.diags + array_bounds,
                          key=lambda d: (d.offset, d.line, d.col))
         a.scopes = parser.scopes
@@ -3217,21 +3535,38 @@ class FastEngine(object):
         return None, None
 
     def _receiver_before(self, text, end):
+        """Root name of the expression ending at ``end``.
+
+        Handles subscript chains (``arr[0][1]``) and call trailers
+        (``make()``, ``v.back()``): for a call the callee name is returned,
+        so a function with a known return type can resolve its members.
+        """
         j = end
         while j >= 0 and text[j] in " \t":
             j -= 1
-        # 回溯紧邻的下标链：arr[0][1].f -> arr。单个 ']' 只跳一层，
-        # 这里反复配对 '['/']' 直到最左侧的基名。
-        while j >= 0 and text[j] == "]":
-            depth = 1
-            k = j - 1
-            while k >= 0 and depth > 0:
-                if text[k] == "]":
-                    depth += 1
-                elif text[k] == "[":
-                    depth -= 1
-                k -= 1
-            j = k
+        while j >= 0:
+            if text[j] == "]":
+                depth = 1
+                k = j - 1
+                while k >= 0 and depth > 0:
+                    if text[k] == "]":
+                        depth += 1
+                    elif text[k] == "[":
+                        depth -= 1
+                    k -= 1
+                j = k
+            elif text[j] == ")":
+                depth = 1
+                k = j - 1
+                while k >= 0 and depth > 0:
+                    if text[k] == ")":
+                        depth += 1
+                    elif text[k] == "(":
+                        depth -= 1
+                    k -= 1
+                j = k
+            else:
+                break
             while j >= 0 and text[j] in " \t":
                 j -= 1
         stop = j + 1
@@ -3244,7 +3579,10 @@ class FastEngine(object):
         seen = set()
         items = []
         while scope is not None:
-            for sym in scope.symbols:
+            # Newest declaration first: a name redeclared in the same scope
+            # (legal shadowing in nested blocks, or a later declaration)
+            # must win over the earlier one instead of being deduped away.
+            for sym in reversed(scope.symbols):
                 if sym.name in seen or not sym.name:
                     continue
                 # 前向声明：光标之后才出现的名字此时还不可用。
@@ -3279,31 +3617,16 @@ class FastEngine(object):
                     sym.kind in ("namespace", "type", "enum"):
                 target = sym.target_scope
             if sym is not None and target is None:
-                raw_type = sym.type or ""
-                aliases = {}
-                macros = {}
-                known_types = set(a.type_scopes)
-                for candidate in a.symbols:
-                    if candidate.name_offset >= offset:
-                        continue
-                    if candidate.kind == "alias":
-                        aliases[candidate.name] = candidate.type
-                    elif candidate.kind in ("type", "template type"):
-                        known_types.add(candidate.name)
-                for (ev_name, ev_macro, dead_off) in a.macro_events:
-                    # Interval view: the define must precede the cursor and
-                    # not have been #undef'd before it.
-                    if ev_macro.offset >= offset:
-                        continue
-                    if dead_off is not None and offset >= dead_off:
-                        continue
-                    macros[ev_name] = ev_macro
-                # One resolver handles language aliases, object-like macros,
-                # function-like macro instantiation and nested alias chains.
-                resolved = ca_types.resolve_type(
-                    raw_type, aliases, macros, a.using_std, known_types)
-                type_name = ca_types.type_base_name(resolved)
-                template_args = _extract_template_args(resolved)
+                resolved, type_name, template_args = \
+                    self._resolve_member_type(a, sym, offset)
+                if type_name == "auto":
+                    # `for (auto& e : v) { e. }`: the parser types e as
+                    # `auto`, losing the element type of the range.
+                    elem = self._range_for_element_type(a, receiver, offset)
+                    if elem:
+                        resolved = elem
+                        type_name = ca_types.type_base_name(resolved)
+                        template_args = _extract_template_args(resolved)
             elif sym is None:
                 type_name = ca_types.type_base_name(receiver)
                 resolved = receiver
@@ -3321,6 +3644,54 @@ class FastEngine(object):
         if not items:
             return []
         return items
+
+    def _resolve_member_type(self, a, sym, offset):
+        """Resolve a symbol's declared type through aliases and macros."""
+        raw_type = sym.type or ""
+        aliases = {}
+        macros = {}
+        known_types = set(a.type_scopes)
+        for candidate in a.symbols:
+            if candidate.name_offset >= offset:
+                continue
+            if candidate.kind == "alias":
+                aliases[candidate.name] = candidate.type
+            elif candidate.kind in ("type", "template type"):
+                known_types.add(candidate.name)
+        for (ev_name, ev_macro, dead_off) in a.macro_events:
+            # Interval view: the define must precede the cursor and not
+            # have been #undef'd before it.
+            if ev_macro.offset >= offset:
+                continue
+            if dead_off is not None and offset >= dead_off:
+                continue
+            macros[ev_name] = ev_macro
+        # One resolver handles language aliases, object-like macros,
+        # function-like macro instantiation and nested alias chains.
+        resolved = ca_types.resolve_type(
+            raw_type, aliases, macros, a.using_std, known_types)
+        return (resolved, ca_types.type_base_name(resolved),
+                _extract_template_args(resolved))
+
+    def _range_for_element_type(self, a, name, offset):
+        """Element type of a ``for (auto& name : container)`` binding."""
+        pattern = re.compile(
+            r"\bfor\s*\(\s*(?:const\s+)?auto\s*(?:&&?)?\s*"
+            + re.escape(name) + r"\s*:\s*([A-Za-z_]\w*)")
+        for m in pattern.finditer(a.text):
+            if m.start() > offset:
+                break
+            cont = self._lookup(a, m.group(1), m.start())
+            if cont is None:
+                continue
+            resolved, _type_name, _targs = \
+                self._resolve_member_type(a, cont, m.start())
+            base, args = _container_type_args(resolved)
+            if base in _MAP_TYPE_NAMES and len(args) >= 2:
+                return "pair<%s, %s>" % (args[0], args[1])
+            if args:
+                return args[0]
+        return ""
 
     def _collect_members(self, a, scope, seen, items, offset, template_args=None, depth=0):
         if scope is None or depth > 6:

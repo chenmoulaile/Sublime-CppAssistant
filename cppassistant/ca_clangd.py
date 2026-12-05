@@ -137,8 +137,13 @@ def line_col_utf16(text, offset):
     """
     line_start = text.rfind("\n", 0, offset) + 1
     line = text.count("\n", 0, line_start)
+    segment = text[line_start:offset]
+    if segment.endswith("\r") and offset < len(text) and text[offset] == "\n":
+        # A position on the '\n' of a CRLF line: the '\r' belongs to the
+        # terminator, not to the line content (offset_from_position agrees).
+        segment = segment[:-1]
     col = 0
-    for ch in text[line_start:offset]:
+    for ch in segment:
         col += 2 if ord(ch) > 0xFFFF else 1
     return line, col
 
@@ -622,7 +627,7 @@ def parse_signature_help(result):
         ap = 0
     lines = []
     doc = None
-    active_line = 0
+    active_label = None
     for i, sig in enumerate(sigs):
         if not isinstance(sig, dict):
             continue
@@ -630,7 +635,7 @@ def parse_signature_help(result):
         if not label:
             continue
         if i == act:
-            active_line = len(lines)
+            active_label = label
         lines.append((label, i == act))
         if i == act:
             d = sig.get("documentation")
@@ -640,9 +645,9 @@ def parse_signature_help(result):
                 doc = d or None
     if not lines:
         return None
-    if active_line >= len(lines):
-        active_line = 0
-    return {"active": lines[active_line][0],
+    if active_label is None:
+        active_label = lines[0][0]
+    return {"active": active_label,
             "param": ap, "lines": lines, "doc": doc}
 
 
@@ -656,6 +661,9 @@ class ClangdClient(object):
       - 同步补全：on_query_completions 所在线程等待 Event，带超时。
     """
 
+    # Upper bound for _doc_version_counters before closed URIs are pruned.
+    _MAX_VERSION_COUNTERS = 4096
+
     def __init__(self, binary, args, root_dir, fallback_flags=None,
                  on_notify=None, on_apply_edit=None):
         self.binary = binary
@@ -668,8 +676,18 @@ class ClangdClient(object):
         self.on_apply_edit = on_apply_edit
         self.proc = None
         self._wlock = threading.Lock()
+        # Document-sync state (_doc_versions/_doc_texts/_doc_version_counters)
+        # is touched from the UI thread (completion) and worker threads
+        # (hover/format/rename).  One lock serialises the whole
+        # check-text/assign-version/send sequence, so clangd can never see
+        # two didOpen frames for one URI, two different texts under the same
+        # version, or an older text after a newer one.
+        self._doc_lock = threading.Lock()
         self._pending = {}      # id -> {"event": Event, "resp": dict|None}
+        self._pending_lock = threading.Lock()
         self._idgen = [0]
+        self._id_lock = threading.Lock()
+        self._reader_thread = None
         self._doc_versions = {}  # uri -> 当前打开文档的版本
         # 关闭再打开同一 URI 时也保持单调递增，避免旧会话的异步诊断
         # 与新会话重置到 version=1 后发生版本号碰撞。
@@ -708,6 +726,7 @@ class ClangdClient(object):
             **_hidden_window_kwargs())
         t = threading.Thread(target=self._reader_loop)
         t.daemon = True
+        self._reader_thread = t
         t.start()
         params = {
             "processId": os.getpid(),
@@ -771,11 +790,30 @@ class ClangdClient(object):
         }
         self._send_request("initialize", params, cb=self._on_initialized)
 
+        def _initialize_watchdog():
+            # A clangd that stays alive but never answers initialize would
+            # otherwise be reused by the host forever (is_alive() is true,
+            # is_ready() is false, every request just times out).
+            if self._ready.wait(30.0):
+                return
+            self._dead.set()
+            try:
+                self.proc.terminate()
+            except Exception:
+                pass
+
+        watchdog = threading.Thread(target=_initialize_watchdog)
+        watchdog.daemon = True
+        watchdog.start()
+
     def _on_initialized(self, resp):
-        # initialize 成功与否都以 _ready 放行；失败时补全请求会超时走兜底
+        if resp is None:
+            # initialize was rejected (JSON-RPC error): do not pretend to
+            # be ready, or every later request burns its full timeout.
+            self._dead.set()
+            return
         self._ready.set()
-        if resp is not None:
-            self.notify("initialized", {})
+        self.notify("initialized", {})
 
     def is_alive(self):
         if self.proc is None or self._dead.is_set():
@@ -786,7 +824,11 @@ class ClangdClient(object):
         return self._ready.is_set() and self.is_alive()
 
     def shutdown(self):
-        """礼貌关闭：shutdown -> exit -> kill（尽力而为，不阻塞）。"""
+        """礼貌关闭：shutdown -> exit -> terminate -> kill -> 回收。
+
+        有界等待：调用方可能在 UI 线程（切换引擎/设置变化），所以最多
+        阻塞约 1 秒；读线程在进程退出后自行结束，能 join 就 join。
+        """
         try:
             self.request("shutdown", None, timeout=0.3)
         except Exception:
@@ -795,16 +837,44 @@ class ClangdClient(object):
             self.notify("exit", None)
         except Exception:
             pass
-        try:
-            if self.proc is not None:
-                self.proc.terminate()
-        except Exception:
-            pass
+        proc = self.proc
+        if proc is not None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=0.3)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=0.5)
+                except Exception:
+                    pass
+            for stream in (getattr(proc, "stdin", None),
+                           getattr(proc, "stdout", None)):
+                try:
+                    if stream is not None:
+                        stream.close()
+                except Exception:
+                    pass
         self._dead.set()
+        thread = self._reader_thread
+        if thread is not None and thread is not threading.current_thread():
+            try:
+                thread.join(timeout=0.5)
+            except Exception:
+                pass
 
     # ---- 底层收发 ----
 
     def _write_frame(self, obj):
+        """Write one JSON-RPC frame; return True on success.
+
+        Callers that track a pending request must know that the frame was
+        never sent (pipe closed, process dead) instead of waiting for a
+        response that can never arrive.
+        """
         data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         frame = (u"Content-Length: %d\r\n\r\n"
                  % len(data)).encode("ascii") + data
@@ -812,14 +882,20 @@ class ClangdClient(object):
             try:
                 self.proc.stdin.write(frame)
                 self.proc.stdin.flush()
+                return True
             except Exception:
                 self._dead.set()
+                return False
 
     def notify(self, method, params):
         if self.proc is None or self._dead.is_set():
             return
-        self._write_frame({"jsonrpc": "2.0", "method": method,
-                           "params": params})
+        msg = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            # JSON-RPC 2.0: params, when present, must be structured;
+            # `"params": null` (e.g. for exit) is invalid.
+            msg["params"] = params
+        self._write_frame(msg)
 
     def _send_request(self, method, params, cb=None):
         """发送请求并返回 pending entry（含 "id"）。
@@ -830,15 +906,34 @@ class ClangdClient(object):
         整个丢掉——必须用这里给出的引用。
         cb 在读线程被调用（参数为响应 dict 或 None=进程退出）。
         """
-        self._idgen[0] += 1
-        rid = self._idgen[0]
+        with self._id_lock:
+            # ``self._idgen[0] += 1`` is a load/add/store sequence: two
+            # threads (completion on the UI thread, hover on a worker)
+            # could read the same value and register two requests under
+            # one id, misrouting responses and dropping both.
+            self._idgen[0] += 1
+            rid = self._idgen[0]
         msg = {"jsonrpc": "2.0", "id": rid, "method": method}
         if params is not None:
             msg["params"] = params
         entry = {"event": threading.Event(), "cb": cb, "method": method,
                  "id": rid}
-        self._pending[rid] = entry
-        self._write_frame(msg)
+        with self._pending_lock:
+            if self._dead.is_set():
+                # The process died between the caller's check and here:
+                # wake the entry immediately instead of burning a timeout.
+                entry["event"].set()
+                return entry
+            self._pending[rid] = entry
+        try:
+            if not self._write_frame(msg):
+                self._pending.pop(rid, None)
+                entry["event"].set()
+        except Exception:
+            # json.dumps failed (non-serializable params): do not leak the
+            # pending entry or burn the id.
+            self._pending.pop(rid, None)
+            raise
         return entry
 
     def request_full(self, method, params, timeout=1.0):
@@ -882,16 +977,25 @@ class ClangdClient(object):
                     break
                 sline = line.strip()
                 if not sline:
-                    if "content-length" in headers:
+                    # Always reset: a stray blank line must not merge stale
+                    # headers into the next message.
+                    length = headers.get("content-length")
+                    headers = {}
+                    if length is None:
+                        continue
+                    try:
+                        n = int(length)
+                    except Exception:
+                        continue
+                    body = self._read_exact(stdout, n)
+                    if body is not None:
+                        # One malformed message must never kill the reader
+                        # thread (that would silently mark the whole client
+                        # dead and lose the warm preamble).
                         try:
-                            length = int(headers["content-length"])
-                        except Exception:
-                            headers = {}
-                            continue
-                        body = self._read_exact(stdout, length)
-                        headers = {}
-                        if body is not None:
                             self._dispatch(body)
+                        except Exception:
+                            pass
                     continue
                 k, _, v = sline.partition(b":")
                 try:
@@ -903,8 +1007,14 @@ class ClangdClient(object):
             pass
         self._on_exit()
 
-    @staticmethod
-    def _read_exact(f, n):
+    _MAX_MESSAGE_BYTES = 64 * 1024 * 1024
+
+    @classmethod
+    def _read_exact(cls, f, n):
+        # A bogus Content-Length must not block the reader forever or
+        # allocate unbounded memory.
+        if n < 0 or n > cls._MAX_MESSAGE_BYTES:
+            return None
         buf = bytearray()
         while len(buf) < n:
             chunk = f.read(n - len(buf))
@@ -916,14 +1026,16 @@ class ClangdClient(object):
     def _on_exit(self):
         self._dead.set()
         self._ready.set()  # 让等待者立刻醒来并拿到 None
-        for entry in list(self._pending.values()):
+        with self._pending_lock:
+            pending = list(self._pending.values())
+            self._pending.clear()
+        for entry in pending:
             try:
                 ev = entry.get("event")
                 if ev is not None:
                     ev.set()
             except Exception:
                 pass
-        self._pending.clear()
 
     def _respond(self, rid, result):
         """回复服务器反向请求（workspace/configuration / applyEdit 等）。"""
@@ -952,7 +1064,15 @@ class ClangdClient(object):
                         rid, {"applied": False,
                               "failureReason": "unsupported"})
                 else:
-                    def respond(applied, reason=None):
+                    state = {"responded": False}
+
+                    def respond(applied, reason=None, _state=state):
+                        # Two responses for one server request would violate
+                        # the protocol; the UI callback and an exception path
+                        # can otherwise both call this closure.
+                        if _state["responded"]:
+                            return
+                        _state["responded"] = True
                         result = {"applied": bool(applied)}
                         if reason:
                             result["failureReason"] = reason
@@ -988,7 +1108,13 @@ class ClangdClient(object):
                 nu = _norm_uri(uri)
                 incoming_version = params.get("version")
                 current_version = None
-                for doc_uri, doc_version in self._doc_versions.items():
+                # Snapshot under the lock: the UI/worker threads mutate the
+                # dict while this loop runs, and a concurrent didOpen would
+                # raise "dictionary changed size during iteration" inside
+                # the reader thread.
+                with self._doc_lock:
+                    docs = list(self._doc_versions.items())
+                for doc_uri, doc_version in docs:
                     if _norm_uri(doc_uri) == nu:
                         current_version = doc_version
                         break
@@ -1042,6 +1168,21 @@ class ClangdClient(object):
         self._doc_versions[uri] = nxt
         return nxt
 
+    def sync_document(self, path, text):
+        """Send didOpen/didChange for ``path`` with the latest text.
+
+        The whole check/assign/send sequence runs under ``_doc_lock`` so
+        concurrent callers cannot interleave two didOpen frames, reuse one
+        version for different texts, or send an older text after a newer
+        one.  Returns True when a frame was sent.
+        """
+        uri = path_to_uri(path)
+        with self._doc_lock:
+            if uri not in self._doc_versions:
+                self.open_document(path, text)
+                return True
+            return self.change_document(path, text)
+
     def open_document(self, path, text):
         uri = path_to_uri(path)
         self._doc_texts[uri] = text
@@ -1071,16 +1212,24 @@ class ClangdClient(object):
 
     def close_document(self, path):
         uri = path_to_uri(path)
-        self.notify("textDocument/didClose",
-                    {"textDocument": {"uri": uri}})
-        nu = _norm_uri(uri)
-        self._doc_versions.pop(uri, None)
-        self._doc_texts.pop(uri, None)
-        self._diagnostics_raw.pop(nu, None)
-        # 同时清掉旧诊断与 preamble 标记：重开同一文件时若在新诊断到达前
-        # 就被渲染，不应拿到上一会话的陈旧诊断（XC-new-13）。
-        self._diagnostics.pop(nu, None)
-        self._preamble_ready.discard(nu)
+        with self._doc_lock:
+            self.notify("textDocument/didClose",
+                        {"textDocument": {"uri": uri}})
+            nu = _norm_uri(uri)
+            self._doc_versions.pop(uri, None)
+            self._doc_texts.pop(uri, None)
+            self._diagnostics_raw.pop(nu, None)
+            # 同时清掉旧诊断与 preamble 标记：重开同一文件时若在新诊断到达前
+            # 就被渲染，不应拿到上一会话的陈旧诊断（XC-new-13）。
+            self._diagnostics.pop(nu, None)
+            self._preamble_ready.discard(nu)
+            # The monotonic counters exist to reject late diagnostics from a
+            # previous session, but they would otherwise grow forever (one
+            # entry per file ever opened).  Prune closed URIs when large.
+            if len(self._doc_version_counters) > self._MAX_VERSION_COUNTERS:
+                for old in [u for u in self._doc_version_counters
+                            if u not in self._doc_versions]:
+                    self._doc_version_counters.pop(old, None)
 
     def has_document(self, path):
         return path_to_uri(path) in self._doc_versions
@@ -1099,9 +1248,12 @@ class ClangdClient(object):
         无该文件诊断时返回 None；空列表表示 clangd 认为"无诊断"。
         """
         nu = _norm_uri(path_to_uri(path))
-        if nu not in self._diagnostics:
+        # close_document may pop the entry between a membership check and
+        # the lookup (it runs on another thread), so use one atomic get.
+        items = self._diagnostics.get(nu)
+        if items is None:
             return None
-        return list(self._diagnostics[nu])
+        return list(items)
 
     def diagnostics_context_for(self, path):
         """返回可用于 codeAction context 的原始诊断。
@@ -1135,10 +1287,7 @@ class ClangdClient(object):
         if not self.is_ready():
             return None
         uri = path_to_uri(path)
-        if uri not in self._doc_versions:
-            self.open_document(path, text)
-        else:
-            self.change_document(path, text)
+        self.sync_document(path, text)
         line, col = line_col_utf16(text, offset)
         self.cancel_pending("textDocument/completion")
         # entry 是 _send_request 给出的直接引用：响应可能在写帧后立刻被
@@ -1188,10 +1337,7 @@ class ClangdClient(object):
         if not self.is_ready():
             return None
         uri = path_to_uri(path)
-        if uri not in self._doc_versions:
-            self.open_document(path, text)
-        else:
-            self.change_document(path, text)
+        self.sync_document(path, text)
         line, col = line_col_utf16(text, offset)
         return (uri, line, col)
 
@@ -1234,7 +1380,7 @@ class ClangdClient(object):
         end_line, end_col = line_col_utf16(text, end)
         if diagnostics is None:
             diagnostics = self.diagnostics_context_for(path)
-        result = self.request("textDocument/codeAction", {
+        resp = self.request_full("textDocument/codeAction", {
             "textDocument": {"uri": uri},
             "range": {
                 "start": {"line": line, "character": col},
@@ -1242,7 +1388,11 @@ class ClangdClient(object):
             },
             "context": {"diagnostics": diagnostics or []},
         }, timeout=timeout)
-        return parse_code_actions(result)
+        if resp is None or "error" in resp:
+            # Timeout / server error stays distinguishable from "no code
+            # actions here" (parse_code_actions(None) would return []).
+            return None
+        return parse_code_actions(resp.get("result"))
 
     def resolve_code_action(self, action, timeout=2.0):
         """请求 codeAction/resolve，返回补全后的原始 CodeAction dict。"""
@@ -1260,9 +1410,15 @@ class ClangdClient(object):
         """
         if not self.is_ready():
             return (None, "clangd is not ready")
+        if isinstance(arguments, list):
+            arg_list = arguments
+        elif arguments:
+            arg_list = [arguments]
+        else:
+            arg_list = []
         resp = self.request_full("workspace/executeCommand", {
             "command": command,
-            "arguments": list(arguments or []),
+            "arguments": arg_list,
         }, timeout=timeout)
         if resp is None:
             return (None, "clangd did not respond")
@@ -1303,12 +1459,14 @@ class ClangdClient(object):
         if pos is None:
             return None
         uri, line, col = pos
-        result = self.request("textDocument/references", {
+        resp = self.request_full("textDocument/references", {
             "textDocument": {"uri": uri},
             "position": {"line": line, "character": col},
             "context": {"includeDeclaration": bool(include_declaration)},
         }, timeout=timeout)
-        return parse_locations(result)
+        if resp is None:
+            return None
+        return parse_locations(resp.get("result"))
 
     def range_formatting(self, path, text, start, end, timeout=2.0):
         """请求 textDocument/rangeFormatting；返回 TextEdit 列表或 None。"""
@@ -1317,7 +1475,7 @@ class ClangdClient(object):
             return None
         uri, line, col = pos
         end_line, end_col = line_col_utf16(text, end)
-        result = self.request("textDocument/rangeFormatting", {
+        resp = self.request_full("textDocument/rangeFormatting", {
             "textDocument": {"uri": uri},
             "range": {
                 "start": {"line": line, "character": col},
@@ -1325,7 +1483,9 @@ class ClangdClient(object):
             },
             "options": {"tabSize": 4, "insertSpaces": True},
         }, timeout=timeout)
-        return parse_text_edits(result)
+        if resp is None:
+            return None
+        return parse_text_edits(resp.get("result"))
 
     # ---- 调用层级 / 类型层级（LSP 3.16）----
 

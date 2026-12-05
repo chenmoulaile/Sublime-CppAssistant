@@ -170,6 +170,30 @@ class ParserTests(unittest.TestCase):
                 if s.kind == "method"][0]
         self.assertTrue(ctor.is_definition)
 
+    def test_type_body_followed_by_declarators(self):
+        text = (u"struct P { int x; } p;\n"
+                u"struct Node { int l, r; } tr[400];\n"
+                u"typedef struct { int y; } Anon;\n"
+                u"Anon an;\n")
+        a = self.engine.analyze(text)
+        self.assertIn("variable", [s.kind for s in a.by_name.get("p", [])])
+        tr = [s for s in a.by_name.get("tr", []) if s.kind == "variable"]
+        self.assertTrue(tr)
+        self.assertEqual(tr[0].array_size, 400)
+        self.assertIn("Anon", a.type_scopes)
+        self.assertIn("type", [s.kind for s in a.by_name.get("Anon", [])])
+
+    def test_second_declarator_reuses_full_type(self):
+        text = u"std::vector<int> a, b;\nlong long c, d;\n"
+        a = self.engine.analyze(text)
+        types = {}
+        for sym in a.symbols:
+            types.setdefault(sym.name, sym.type)
+        self.assertEqual(types["a"], types["b"])
+        self.assertIn("vector", types["b"])
+        self.assertEqual(types["c"], types["d"])
+        self.assertIn("long", types["d"])
+
 
 class CompletionTests(unittest.TestCase):
     def setUp(self):
@@ -205,6 +229,33 @@ class CompletionTests(unittest.TestCase):
         triggers = self._triggers(src, offset)
         self.assertIn("value", triggers)
 
+    def test_range_for_element_member_completion(self):
+        src = (u"vector<pair<int, int>> v;\n"
+               u"for (auto& e : v) { e. }\n")
+        offset = src.index(u"e. ") + 2
+        triggers = self._triggers(src, offset)
+        self.assertIn("first", triggers)
+        self.assertIn("second", triggers)
+
+    def test_call_result_member_completion(self):
+        src = u"vector<int> make();\nint main() { make(). }\n"
+        offset = src.index(u"make(). ") + len(u"make().")
+        triggers = self._triggers(src, offset)
+        self.assertIn("push_back", triggers)
+
+    def test_same_scope_redeclaration_prefers_latest(self):
+        # The for-init variable leaks into the enclosing scope in this
+        # tolerant parser, so the later `vector<int> i` shares one scope
+        # with the earlier `int i`: completion must prefer the latest.
+        src = (u"void f() {\n"
+               u"    for (int i = 0; i < 3; i++) {}\n"
+               u"    vector<int> i;\n"
+               u"    i.\n"
+               u"}\n")
+        offset = src.rindex(u"i.") + 2
+        triggers = self._triggers(src, offset)
+        self.assertIn("push_back", triggers)
+
     def test_scope_completion(self):
         src = (u"namespace geo {\n"
                u"struct Vec { int x; };\n"
@@ -239,6 +290,13 @@ class CompletionTests(unittest.TestCase):
         string_off = src.index(u"\"al\"") + 3
         self.assertEqual(self._triggers(src, comment_off), [])
         self.assertEqual(self._triggers(src, string_off), [])
+
+    def test_line_comment_with_trailing_backslash_spans_lines(self):
+        src = u"int a; // comment \\\nint hidden = 1;\nint visible;\n"
+        a = self.engine.analyze(src)
+        words = [src[t.start:t.end] for t in a.tokens]
+        self.assertNotIn("hidden", words)
+        self.assertIn("visible", words)
 
     def test_include_completion(self):
         src = u"#include <vec\n"
@@ -613,6 +671,79 @@ class IncrementalTests(unittest.TestCase):
                  if a2.text[t.start:t.end] == "value"][0]
         self.assertEqual(value.line, 4)
         self.assertEqual(a2.diags, [])
+
+    def test_edit_inside_backslash_continued_string_matches_full(self):
+        src = u'const char* s = "abc\\\ndef";\nint x = 1;\n'
+        self.engine.analyze(src, cache_key=11, version=1)
+        src2 = src.replace(u'def";', u'dez";')
+        a2 = self.engine.analyze(src2, cache_key=11, version=2)
+        self.assertTrue(a2.incremental)
+        fresh = ca_fast.FastEngine().analyze(src2)
+        self.assertEqual(
+            [(t.kind, src2[t.start:t.end]) for t in a2.tokens],
+            [(t.kind, src2[t.start:t.end]) for t in fresh.tokens])
+        self.assertEqual([(d.line, d.code) for d in a2.diags],
+                         [(d.line, d.code) for d in fresh.diags])
+
+    def test_edit_inside_spliced_line_comment_matches_full(self):
+        src = u"int a; // comment \\\nstill comment\nint b;\n"
+        self.engine.analyze(src, cache_key=12, version=1)
+        src2 = src.replace(u"still comment", u"changed comment")
+        a2 = self.engine.analyze(src2, cache_key=12, version=2)
+        self.assertTrue(a2.incremental)
+        fresh = ca_fast.FastEngine().analyze(src2)
+        self.assertEqual(
+            [(t.kind, src2[t.start:t.end]) for t in a2.tokens],
+            [(t.kind, src2[t.start:t.end]) for t in fresh.tokens])
+        self.assertEqual([(d.line, d.code) for d in a2.diags],
+                         [(d.line, d.code) for d in fresh.diags])
+
+    def _assert_matches_full(self, engine, text):
+        a_inc = engine.analyze(text, cache_key="eq", version=99)
+        a_full = ca_fast.FastEngine().analyze(text)
+        self.assertEqual(
+            [(t.kind, text[t.start:t.end]) for t in a_inc.tokens],
+            [(t.kind, text[t.start:t.end]) for t in a_full.tokens])
+        self.assertEqual(
+            [(d.line, d.col, d.code, d.en) for d in a_inc.diags],
+            [(d.line, d.col, d.code, d.en) for d in a_full.diags])
+        self.assertEqual(
+            sorted((s.name, s.kind, s.type) for s in a_inc.symbols),
+            sorted((s.name, s.kind, s.type) for s in a_full.symbols))
+        self.assertEqual(
+            sorted((n, m.body, dead)
+                   for (n, m, dead) in a_inc.macro_events),
+            sorted((n, m.body, dead)
+                   for (n, m, dead) in a_full.macro_events))
+        self.assertEqual(sorted(a_inc.type_scopes),
+                         sorted(a_full.type_scopes))
+        self.assertEqual(sorted(a_inc.includes), sorted(a_full.includes))
+        self.assertEqual(a_inc.using_std, a_full.using_std)
+
+    def test_incremental_equivalence_across_edits(self):
+        # Snapshot sharing (closed scopes) and checkpoint resume must be
+        # observationally identical to a fresh full parse.
+        eng = ca_fast.FastEngine()
+        text = (u"#include <vector>\n"
+                u"struct P { int x; };\n"
+                u"#define N 4\n"
+                u"void f(vector<P>& v) {\n"
+                u"    for (auto& e : v) { e. }\n"
+                u"    int a[N];\n"
+                u"    a[N] = 1;\n"
+                u"}\n")
+        eng.analyze(text, cache_key="eq", version=1)
+        edits = [
+            text.replace(u"e. }", u"e.x }"),
+            text.replace(u"int a[N];", u"int a[8];"),
+            text.replace(u"N 4", u"N 10"),
+            text.replace(u"struct P { int x; };", u"struct P { int x, y; };"),
+            text.replace(u"a[N] = 1;", u"a[0] = 1;"),
+            text.replace(u"#define N 10\n", u""),
+        ]
+        for i, edited in enumerate(edits):
+            eng.analyze(edited, cache_key="eq", version=i + 2)
+            self._assert_matches_full(eng, edited)
 
     def test_cache_limit_evicts_old_entries(self):
         eng = ca_fast.FastEngine(cache_limit=2)

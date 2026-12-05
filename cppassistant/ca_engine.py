@@ -138,6 +138,25 @@ def _scan(text):
 def _scan_into(st, text):
     """在给定状态下扫描文本，原地推进 st 并返回。热路径，已优化。"""
     i, n = 0, len(text)
+    if st.get("comment"):
+        # Arriving inside a // comment spliced in by a trailing backslash:
+        # skip to the first newline that is not escaped.
+        while True:
+            nl = text.find("\n", i)
+            if nl == -1:
+                st["comment"] = text[i:].rstrip(" \t\r").endswith("\\")
+                return st
+            k = nl - 1
+            while k >= i and text[k] in " \t\r":
+                k -= 1
+            if k >= i and text[k] == "\\":
+                i = nl + 1
+                if i >= n:
+                    return st
+                continue
+            st["comment"] = False
+            i = nl + 1
+            break
     while i < n:
         c = text[i]
         raw = st["raw"]
@@ -178,12 +197,22 @@ def _scan_into(st, text):
             nxt = text[i + 1]
             if nxt == "/":
                 # 行注释状态要记下：光标在 // 内时补全须退场（XS12）。
+                # 行尾反斜杠会把下一行拼进注释（C++ 翻译阶段 2）。
                 st["comment"] = True
-                j = text.find("\n", i)
-                i = n if j == -1 else j
-                if i < n and text[i] == "\n":
-                    st["comment"] = False   # 行注释不跨行
-                    i += 1
+                while True:
+                    j = text.find("\n", i)
+                    if j == -1:
+                        i = n
+                        break
+                    k = j - 1
+                    while k >= i and text[k] in " \t\r":
+                        k -= 1
+                    if k >= i and text[k] == "\\":
+                        i = j + 1
+                        continue
+                    i = j + 1
+                    st["comment"] = False
+                    break
                 continue
             if nxt == "*":
                 st["block"] = True
@@ -263,8 +292,21 @@ def _protected_mask(text):
             i += 1
             continue
         if c == "/" and i + 1 < n and text[i + 1] == "/":
-            j = text.find("\n", i)
-            j = n if j == -1 else j
+            # A trailing backslash splices the next line into the comment.
+            j = i
+            while True:
+                nl = text.find("\n", j)
+                if nl == -1:
+                    j = n
+                    break
+                k = nl - 1
+                while k >= i and text[k] in " \t\r":
+                    k -= 1
+                if k >= i and text[k] == "\\":
+                    j = nl + 1
+                    continue
+                j = nl
+                break
             mark(i, j)
             i = j
             continue
@@ -376,7 +418,10 @@ def detect_context(text, offset, cache_key=None, cache_version=None):
     if ls.startswith("#"):
         m = INCLUDE_RE.match(line)
         if m and m.group(1):
-            return ("include", "", "none", "", m.group(1))
+            # The completion prefix is what was typed after '<' or '"';
+            # returning "" listed every header for any include.
+            return ("include", line[m.end():].strip(), "none", "",
+                    m.group(1))
         return ("preproc", "", "none", "", None)
 
     m = WORD_TAIL_RE.search(tail)
@@ -914,8 +959,15 @@ def _resolve_receiver(env, receiver, accessor, char_before=None):
             return kind
         et = env["elems"].get(receiver)
         if et:
-            if et.startswith(_PAIR_KIND):
+            # Range-for element types are fully qualified (`std::pair<...>`),
+            # so compare the unqualified base instead of a raw prefix: the
+            # old startswith("pair") check never matched and every pair/map
+            # element fell back to the generic member list.
+            base = ca_types.type_base_name(et)
+            if base == _PAIR_KIND:
                 return _PAIR_KIND
+            if base in MEMBERS_DB_FAST:
+                return base
             return None
         return "generic"
     if accessor == "arrow":
@@ -1059,13 +1111,17 @@ def user_items(text, env=None):
 
     for name, sig in env.get("param_types", {}).items():
         add(name, "v", u"参数", u"parameter", sig)
-    for name, type_text in env.get("var_types", {}).items():
-        add(name, "v", u"局部变量", u"local variable", type_text)
 
+    # Functions before variable types: a prototype such as
+    # `vector<int> f(int x);` is also matched by the declaration scanner and
+    # would otherwise be listed as a local variable named f.
     for name, ret, open_idx, close_idx in _function_signatures(text):
         params = text[open_idx + 1:close_idx]
         detail = _collapse_ws(u"%s %s(%s)" % (ret, name, params))
         add(name, "f", u"自定义函数", u"function", detail)
+
+    for name, type_text in env.get("var_types", {}).items():
+        add(name, "v", u"局部变量", u"local variable", type_text)
 
     for m in _STRUCT_RE.finditer(text):
         name = m.group(1)
@@ -1963,8 +2019,24 @@ def basic_checks(code):
             i += 1
             continue
         if c == "/" and i + 1 < n and code[i + 1] == "/":
-            j = code.find("\n", i)
-            i = n if j == -1 else j
+            # Trailing backslashes splice the following lines into the
+            # comment: count the physical lines we skip.
+            j = i
+            while True:
+                nl = code.find("\n", j)
+                if nl == -1:
+                    j = n
+                    break
+                k = nl - 1
+                while k >= i and code[k] in " \t\r":
+                    k -= 1
+                if k >= i and code[k] == "\\":
+                    line += 1
+                    j = nl + 1
+                    continue
+                j = nl
+                break
+            i = j
             continue
         if c == "/" and i + 1 < n and code[i + 1] == "*":
             ctx.block = True
@@ -2147,6 +2219,9 @@ class _FmtState(object):
         self.sstr = False
         self.chr = False
         self.raw = None
+        # True while a // comment spliced into this line by a trailing
+        # backslash is still running.
+        self.lcomment = False
 
     def feed(self, text):
         spans = []
@@ -2242,8 +2317,8 @@ def _format_one_line(raw_line, st, depth, indent_width):
     # 看的是本行从什么状态开始（XS9）。
     enter_sstr, enter_chr = st.sstr, st.chr
     code_spans, prot_spans = _replay(raw_line, pre)
-    st.block, st.sstr, st.chr, st.raw = (
-        pre.block, pre.sstr, pre.chr, pre.raw)
+    st.block, st.sstr, st.chr, st.raw, st.lcomment = (
+        pre.block, pre.sstr, pre.chr, pre.raw, pre.lcomment)
 
     prot_mask = bytearray(len(raw_line))
     for a, b in prot_spans:
@@ -2413,6 +2488,7 @@ def _copy_state(st):
     s2.sstr = st.sstr
     s2.chr = st.chr
     s2.raw = st.raw
+    s2.lcomment = st.lcomment
     return s2
 
 
@@ -2422,6 +2498,12 @@ def _replay(line_text, state):
     n = len(line_text)
     i = 0
     start = 0
+    if state.lcomment:
+        # This line was spliced into the previous line's // comment.
+        prot_spans.append((0, n))
+        if not line_text.rstrip(" \t\r").endswith("\\"):
+            state.lcomment = False
+        return code_spans, prot_spans
     while i < n:
         c = line_text[i]
         if state.raw:
@@ -2470,6 +2552,8 @@ def _replay(line_text, state):
             prot_spans.append((i, n))
             i = n
             start = n
+            if line_text.rstrip(" \t\r").endswith("\\"):
+                state.lcomment = True
             break
         if c == "/" and i + 1 < n and line_text[i + 1] == "*":
             if start < i:

@@ -32,6 +32,15 @@ class FullwidthFixTests(unittest.TestCase):
         self.assertEqual(ca_fixes.find_fullwidth(text), [])
         self.assertEqual(ca_fixes.apply_fixes(text, []), text)
 
+    def test_spliced_line_comment_is_untouched(self):
+        # A trailing backslash splices the next line into the // comment.
+        text = u"// comment \\\n，still comment\nint x;\n"
+        self.assertEqual(ca_fixes.find_fullwidth(text), [])
+        self.assertEqual(
+            [f.old for f in ca_fixes.find_fullwidth(
+                u"// comment \\\nstill comment\nint a，b;\n")],
+            [u"，"])
+
     def test_block_comment_is_untouched(self):
         text = u"/* 块注释（含括号）：不要改 */\nint x;\n"
         self.assertEqual(ca_fixes.find_fullwidth(text), [])

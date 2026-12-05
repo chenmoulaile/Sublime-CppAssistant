@@ -121,8 +121,23 @@ def code_spans(text):
             if nxt == "/":
                 if span_start < i:
                     yield span_start, i
-                nl = text.find("\n", i)
-                i = n if nl == -1 else nl
+                # A trailing backslash splices the next line into the
+                # comment; the whole spliced block is not code.
+                j = i
+                while True:
+                    nl = text.find("\n", j)
+                    if nl == -1:
+                        j = n
+                        break
+                    k = nl - 1
+                    while k >= i and text[k] in " \t\r":
+                        k -= 1
+                    if k >= i and text[k] == "\\":
+                        j = nl + 1
+                        continue
+                    j = nl
+                    break
+                i = j
                 span_start = i
                 continue
             if nxt == "*":

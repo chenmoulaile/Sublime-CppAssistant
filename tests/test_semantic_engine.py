@@ -74,6 +74,50 @@ class SemanticEngineTests(unittest.TestCase):
         self.assertGreaterEqual(first["col"], 1)
         self.assertTrue(first["en"])
 
+    def test_c_header_and_source_parse_with_cxx_standard(self):
+        # libclang picks the language from the extension: `.h` is a C
+        # header and `.c` is C, where -std=c++14 is a fatal driver error.
+        src = u"struct Point { int x; };\n"
+        for name in ("header.h", "source.c"):
+            self.assertEqual(
+                self.engine.diagnostics(src, self.path(name), ARGS), [])
+
+    def test_non_ascii_byte_columns_become_character_columns(self):
+        src = u'    const char* s = u8"\u4e2d\u6587"; int x = ;\n'
+        diags = self.engine.diagnostics(src, self.path("col.cpp"), ARGS)
+        self.assertTrue(diags)
+        # 1-based character column of the offending ';' (libclang reports
+        # a UTF-8 byte column, which is larger after the Chinese text).
+        expected = src.rindex(u";") + 1
+        self.assertIn(expected, [d["col"] for d in diags])
+
+    def test_definition_columns_are_character_based(self):
+        src = u'const char* s = "\u4e2d\u6587"; int target = 7;\n'
+        hits = self.engine.find_definitions(
+            src, src.index(u"target") + len(u"target"),
+            self.path("goto.cpp"), ARGS)
+        self.assertTrue(hits)
+        self.assertEqual(hits[0]["col"], src.index(u"target"))
+
+    def test_definition_inside_string_literal_is_rejected(self):
+        # A word inside a string literal must not resolve to the string.
+        src = u'const char* s = "target"; int target = 7;\n'
+        hits = self.engine.find_definitions(
+            src, src.index(u"target") + len(u"target"),
+            self.path("string_cursor.cpp"), ARGS)
+        self.assertEqual(hits, [])
+
+    def test_closed_engine_is_replaced(self):
+        first = ca_semantic.engine(enable_pch=False)
+        try:
+            first.close()
+            second = ca_semantic.engine(enable_pch=False)
+            self.assertIsNot(first, second)
+            # Must not raise "semantic engine is closed".
+            second.diagnostics(u"int x;\n", self.path("closed.cpp"), ARGS)
+        finally:
+            ca_semantic.release()
+
     def test_compiler_diagnostic_shape(self):
         src = u"int main() { return missing_name; }\n"
         diags = self.engine.compiler_diagnostics(

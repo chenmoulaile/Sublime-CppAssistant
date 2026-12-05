@@ -72,6 +72,13 @@ _compiler_cache = {"configured": None, "path": None, "done": False,
 _semantic_state = {"ready": False, "sig": None, "error": "",
                    "checked": 0.0, "engine": None}
 
+# libclang 补全结果缓存：clang_codeCompleteAt 可能耗时数百毫秒，绝不能在
+# UI 线程执行。第一次弹窗先用内置结果，语义结果到达后再刷新弹窗
+# （与 clangd 的异步补全同一模式）。键 = (buffer_id, change_count, offset)。
+_libclang_completion_cache = {}
+_libclang_completion_inflight = set()
+_libclang_completion_lock = threading.Lock()
+
 CPP_SCOPE = "source.c++, source.c"
 
 # clangd 需要完整文档才能保证 LSP 位置正确。超过这个大小就退回内置
@@ -971,10 +978,7 @@ def _warm_clangd_document(view):
         if size > _CLANGD_MAX_CHARS:
             return False
         text = view.substr(sublime.Region(0, size))
-        if client.has_document(fname):
-            return client.change_document(fname, text)
-        client.open_document(fname, text)
-        return True
+        return client.sync_document(fname, text)
     except Exception as e:
         _log_error("clangd document warm-up", e)
         return False
@@ -1444,22 +1448,13 @@ class CaEventListener(sublime_plugin.EventListener):
             # 绝不在 UI 线程冷启动/冷解析（PCH 预热后通常 <20ms）。
             if (size <= 400000 and _libclang_allowed()
                     and _s("libclang_completion", True)):
-                eng = _semantic_engine_if_ready()
-                if eng is not None and not eng.is_busy():
-                    try:
-                        lib_items = eng.complete(
-                            text, off, view.file_name(), _semantic_args(),
-                            cache_key=("lint", view.id()),
-                            allow_parse=False)
-                    except Exception as e:
-                        _log_error("libclang completion", e)
-                        lib_items = []
-                    if lib_items:
-                        seen_lc = set(d.get("trigger") for d in lib_items)
-                        results = lib_items + [
-                            d for d in results
-                            if d.get("trigger") not in seen_lc]
-                        _clangd_state["stats"]["libclang"] += 1
+                lib_items = _libclang_completions(view, text, off)
+                if lib_items:
+                    seen_lc = set(d.get("trigger") for d in lib_items)
+                    results = lib_items + [
+                        d for d in results
+                        if d.get("trigger") not in seen_lc]
+                    _clangd_state["stats"]["libclang"] += 1
             dicts = _tier_sort_static(results, prefix)
             _attach_pbds_includes(dicts)
             _stash_includes(view, dicts)
@@ -1702,6 +1697,15 @@ class CaEventListener(sublime_plugin.EventListener):
 
     def on_post_save_async(self, view):
         self._maybe_lint(view)
+        # A saved header may have changed what other open translation units
+        # include: the semantic cache is keyed by the main buffer text, so
+        # stale TUs would otherwise survive indefinitely.
+        eng = _semantic_state.get("engine")
+        if eng is not None:
+            try:
+                eng.clear()
+            except Exception as e:
+                _log_error("libclang cache clear on save", e)
         if _is_cpp(view) and _clangd_enabled():
             sublime.set_timeout(
                 lambda: _warm_clangd_document(view), 0)
@@ -1864,6 +1868,9 @@ class CaEventListener(sublime_plugin.EventListener):
                       if k[0] == bid]:
                 _clangd_state["async_cache"].pop(k, None)
             _clangd_state["pending_includes"].pop(bid, None)
+        with _libclang_completion_lock:
+            for k in [k for k in _libclang_completion_cache if k[0] == bid]:
+                _libclang_completion_cache.pop(k, None)
 
 
 # ---------------------------------------------------------------------------
@@ -2150,20 +2157,80 @@ def _semantic_engine_if_ready():
     return st["engine"]
 
 
+def _libclang_completions(view, text, off):
+    """Cached libclang completion items for this exact buffer revision.
+
+    ``clang_codeCompleteAt`` can take hundreds of milliseconds, so it runs
+    on a worker thread: the first popup shows the builtin results and is
+    refreshed when the semantic items arrive (same pattern as clangd's
+    ``on_arrival``).  Returns only already-computed items.
+    """
+    key = (view.buffer_id(), view.change_count(), off)
+    with _libclang_completion_lock:
+        cached = _libclang_completion_cache.get(key)
+    if cached is not None:
+        return cached
+    eng = _semantic_engine_if_ready()
+    if eng is None or eng.is_busy():
+        return []
+    with _libclang_completion_lock:
+        if key in _libclang_completion_inflight:
+            return []
+        _libclang_completion_inflight.add(key)
+    fname = view.file_name()
+    args = _semantic_args()
+    vid = view.id()
+
+    def worker():
+        items = []
+        try:
+            items = eng.complete(text, off, fname, args,
+                                 cache_key=("lint", vid),
+                                 allow_parse=False)
+        except Exception as e:
+            _log_error("libclang completion", e)
+
+        def deliver():
+            with _libclang_completion_lock:
+                _libclang_completion_inflight.discard(key)
+                _libclang_completion_cache[key] = items
+                while len(_libclang_completion_cache) > 16:
+                    _libclang_completion_cache.pop(
+                        next(iter(_libclang_completion_cache)))
+            if items and view.is_valid():
+                _maybe_refresh_popup(view, key)
+
+        sublime.set_timeout(deliver, 0)
+
+    th = threading.Thread(target=worker)
+    th.daemon = True
+    th.start()
+    return []
+
+
 def _release_libclang():
     """Unload libclang so the pure-local mode frees its memory.
 
     Switching to ``builtin`` should actually shrink the process, not just
-    stop using an already-loaded native library.
+    stop using an already-loaded native library.  The actual close can
+    block behind an in-flight libclang parse, so it runs on a worker
+    thread: the UI thread must never wait for the engine lock.
     """
     st = _semantic_state
-    eng = st.get("engine")
     st.update(ready=False, engine=None, sig=None, checked=0.0)
-    if eng is not None:
+    with _libclang_completion_lock:
+        _libclang_completion_cache.clear()
+        _libclang_completion_inflight.clear()
+
+    def _close():
         try:
-            eng.close()
+            ca_semantic.release()
         except Exception as e:
             _log_error("libclang close", e)
+
+    th = threading.Thread(target=_close)
+    th.daemon = True
+    th.start()
 
 
 def _display_language():
