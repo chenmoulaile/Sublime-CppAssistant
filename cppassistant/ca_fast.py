@@ -33,7 +33,7 @@ import time
 try:
     from . import ca_types
 except ImportError:  # direct module import used by standalone tooling
-    import ca_types
+    import ca_types  # type: ignore[no-redef]
 
 
 # ---------------------------------------------------------------------------

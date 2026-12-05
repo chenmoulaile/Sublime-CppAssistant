@@ -28,6 +28,8 @@ Usage (works from any working directory):
   python tools/review.py --tests-only     # unittest suite only
   python tools/review.py --flake8         # + flake8 (optional, fails if absent)
   python tools/review.py --mypy           # + mypy (optional, fails if absent)
+  # --flake8 / --mypy reuse the exact argument lists of the CI workflow
+  # (.github/workflows/tests.yml), so they predict the build result.
   python tools/review.py --check NAME     # + any "python -m NAME" tool
   python tools/review.py --list           # print the files the gate checks
   python tools/review.py --root PATH      # review another tree
@@ -184,24 +186,70 @@ def static_tool_available(name):
     return True
 
 
-def run_static_tool(name, root, files):
-    """Run ``python -m <name> <files>`` from ``root``.
+# CI parity: .github/workflows/tests.yml invokes flake8 and mypy with exactly
+# these argument lists.  Reusing them here means ``--flake8`` / ``--mypy``
+# report locally what the workflow will report, instead of a different
+# (wider or narrower) check that can hide a red build.
+CI_TOOL_ARGS = {
+    "flake8": (
+        (".", "--count", "--select=E9,F63,F7,F82",
+         "--show-source", "--statistics"),
+        (".", "--count", "--exit-zero", "--max-complexity=10",
+         "--max-line-length=120", "--statistics"),
+    ),
+    "mypy": (
+        ("--ignore-missing-imports", "--python-version", "3.10",
+         "--disable-error-code=var-annotated",
+         "cppassistant/", "CppAssistant.py"),
+    ),
+}
 
-    Returns ``(ran, exit_code, output)``.  ``ran`` is False when the
-    tool module is not installed in the running interpreter; callers
-    must treat that as NOT RUN.
+
+def ci_tool_args(name, root):
+    """CI argument lists for ``name``, or None when they do not apply.
+
+    They only apply when at least one of the paths the workflow passes
+    exists under ``root``; a throwaway ``--root`` tree keeps the plain
+    "check every collected file" behaviour.
+    """
+    arg_lists = CI_TOOL_ARGS.get(name)
+    if arg_lists is None:
+        return None
+    for args in arg_lists:
+        for arg in args:
+            if os.path.exists(os.path.join(root, arg)):
+                return arg_lists
+    return None
+
+
+def run_static_tool(name, root, files):
+    """Run ``python -m <name> <args>`` from ``root``.
+
+    ``args`` is the CI argument list for the known tools (see
+    ``CI_TOOL_ARGS``) and ``files`` otherwise.  Returns
+    ``(ran, exit_code, output)``.  ``ran`` is False when the tool module
+    is not installed in the running interpreter; callers must treat that
+    as NOT RUN.  Several argument lists run in order and the first
+    non-zero exit code wins (flake8's second pass is ``--exit-zero``).
     """
     if not static_tool_available(name):
         return False, None, ""
     exe = sys.executable or "python"
-    cmd = [exe, "-m", name] + list(files)
-    child = subprocess.Popen(
-        cmd, cwd=root, stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    out = child.communicate()[0]
-    if isinstance(out, bytes):
-        out = out.decode("utf-8", "replace")
-    return True, child.returncode, out or ""
+    arg_lists = ci_tool_args(name, root) or [tuple(files)]
+    exit_code = 0
+    output = ""
+    for args in arg_lists:
+        cmd = [exe, "-m", name] + list(args)
+        child = subprocess.Popen(
+            cmd, cwd=root, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        out = child.communicate()[0]
+        if isinstance(out, bytes):
+            out = out.decode("utf-8", "replace")
+        output += out or ""
+        if child.returncode and not exit_code:
+            exit_code = child.returncode
+    return True, exit_code, output
 
 
 def check_optional_tools(names, root, files):

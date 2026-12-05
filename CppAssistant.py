@@ -2359,9 +2359,9 @@ def _lint_work(view_id, src, workdir, fname, gen, ckey):
     text = _decode(out)
     entries = ca_engine.parse_compiler_output(text)
     diags = []
-    for e in entries:
-        e["tier"] = "compiler"
-        diags.append(e)
+    for entry in entries:
+        entry["tier"] = "compiler"
+        diags.append(entry)
 
     def done():
         if gen != _lint_gen.get(view_id):

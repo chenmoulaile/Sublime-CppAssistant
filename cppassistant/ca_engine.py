@@ -15,7 +15,7 @@ import re
 try:
     from . import ca_types
 except ImportError:  # direct module import used by standalone tooling
-    import ca_types
+    import ca_types  # type: ignore[no-redef]
 
 from .ca_stdlib_data import (
     MEMBERS_DB_FAST, GENERIC_MEMBERS_FAST, STD_ITEMS_ALL,
