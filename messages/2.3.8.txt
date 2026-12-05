@@ -1,0 +1,20 @@
+CppAssistant 2.3.8
+
+- Smoother typing on big files: the parser snapshot now shares finished scopes
+  instead of copying the whole file on every keystroke (400 KB completion went
+  from ~377 ms to ~122 ms; the no-engine incremental benchmark is ~34% faster).
+- libclang completion runs in the background: it never blocks the editor, and
+  the popup refreshes when the semantic results arrive.
+- More accurate completions: range-for elements (e.first / kv.second), call
+  results (make().), struct declarations written as `struct P { ... } p;`,
+  multiple declarators (`std::vector<int> a, b;`), the newest declaration, and
+  `#include <opt` now filtering by the typed header.
+- Fixed multi-line strings and `//` comments continued with a backslash in the
+  incremental parser, the formatter and the full-width punctuation fixer.
+- libclang fixes: .h/.c files parse with a C++ standard, diagnostics and F12 use
+  correct columns after non-ASCII text, F12 inside a string no longer jumps to
+  the string, and the engine recovers after being closed.
+- clangd client hardening: no more silent reader-thread death, duplicated
+  request ids or interleaved document updates; shutdown reaps the process.
+
+See CHANGELOG.md for details.

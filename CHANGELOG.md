@@ -3,6 +3,54 @@
 All notable changes to CppAssistant are documented here. The project follows
 semantic versioning; Package Control installs the newest tag.
 
+## v2.3.8 — 2026-12-06
+
+### Fixed
+
+- **Semantic engine (libclang).** `.h` and `.c` files no longer fail to parse
+  when a C++ `-std=` flag is active; columns from libclang are converted from
+  UTF-8 bytes to character columns (diagnostics and F12); a closed engine is
+  recreated instead of being reused; F12 inside a string literal no longer
+  jumps to the string itself; PCH directories are shared safely across
+  windows, a failed PCH is retried instead of disabled forever, and cached
+  translation units are disposed correctly.
+- **clangd client.** The reader thread no longer dies on concurrent document
+  bookkeeping (which silently dropped the warm preamble), request ids are
+  allocated atomically, document open/change/version is serialised, shutdown
+  reaps the process and joins the reader, and a clangd that never answers
+  `initialize` is restarted instead of reused forever.
+- **Builtin engine (FastEngine).** Incremental re-lexing now handles
+  backslash-continued string literals and `//` comments; `struct P { ... } p;`,
+  `} tr[N];` and `typedef struct { ... } P;` declare their trailing names;
+  `std::vector<int> a, b;` types `b` correctly; range-for elements
+  (`for (auto& e : v) { e. }`) and call results (`make().`) resolve members;
+  the newest declaration wins; and `#include <opt` filters by the typed header.
+- **Builtin database (legacy engine).** Range-for element types such as
+  `std::pair<...>` resolve to pair members, and include completion now uses the
+  typed prefix instead of listing every header.
+
+### Performance
+
+- **Checkpoint snapshots share immutable parser state.** Closed scopes and
+  symbols are no longer deep-copied on every keystroke: 400 KB incremental
+  completion dropped from ~377 ms to ~122 ms, and the no-engine benchmark's
+  incremental scenario improved ~34% (83.8 ms → 55.6 ms at 50 KB).
+- Bracket diagnostics and the matched-pair map come from one pass (reused when
+  resuming), array-bounds checking only rechecks the edited statement, a
+  common-prefix line diff replaces the per-line loop, token text is sliced once
+  per parse, and the constructor-colon scan is linear instead of quadratic.
+- libclang completion now runs on a worker thread and refreshes the popup when
+  results arrive, so `clang_codeCompleteAt` never blocks the UI thread.
+- Semantic translation-unit cache is LRU instead of insertion-ordered.
+
+### Tests
+
+- 374 tests pass (2 skipped), including new regression tests for incremental
+  parser equivalence, spliced comments, multi-declarator and trailing
+  declarators, range-for members, clangd document sync, and libclang
+  language/column/cursor handling. `mypy` (CI arguments) and the flake8
+  blocking rules are clean.
+
 ## v2.3.7 — 2026-12-05
 
 ### Fixed
