@@ -119,11 +119,21 @@ jobs:
           python-version: "3.12"
       - name: Create .sublime-package
         run: |
+          # Sublime loads plugins as submodules of the package namespace.
+          # Keep the repository root free of __init__.py (the repo directory
+          # contains a hyphen and is not a valid Python package name), but
+          # include an explicit package initializer in the installed archive
+          # so CppAssistant.CppAssistant and its relative imports always have
+          # a real parent package.
+          printf '%s\n' '# -*- coding: utf-8 -*-' \
+            '"""Sublime Text package entry point for CppAssistant."""' \
+            'from . import CppAssistant as _plugin' > __init__.py
           zip -r CppAssistant.sublime-package . \
             -x "*.git*" -x "*/__pycache__/*" -x "*.pyc" \
             -x "tests/*" -x ".github/*" -x ".mypy_cache/*" \
             -x ".pytest_cache/*" -x "*.egg-info/*" \
             -x ".gitignore" -x ".gitattributes"
+          rm __init__.py
       - name: Upload package artifact
         uses: actions/upload-artifact@v7
         with:

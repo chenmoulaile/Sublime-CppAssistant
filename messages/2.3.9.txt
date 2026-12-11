@@ -1,0 +1,9 @@
+CppAssistant 2.3.9
+
+- Fixed package initialization so Sublime registers CppAssistant commands in
+  the Preferences > Package Settings menu. The release archive now explicitly
+  initializes the package and loads its main plugin module.
+- clangd communication now uses a dedicated writer thread, keeping the UI and
+  the response reader from blocking on a full pipe.
+
+See CHANGELOG.md for details.

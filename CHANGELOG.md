@@ -3,6 +3,25 @@
 All notable changes to CppAssistant are documented here. The project follows
 semantic versioning; Package Control installs the newest tag.
 
+## v2.3.9 — 2026-12-11
+
+### Fixed
+
+- **Package initialization.** The release archive now contains an explicit
+  package-root `__init__.py` that imports the main plugin module. This makes
+  `CppAssistant.CppAssistant` and its relative imports resolve during Sublime's
+  package loading, so commands are registered instead of appearing disabled
+  in the Preferences → Package Settings menu. The initializer is generated
+  only inside the release archive; the repository folder name contains a
+  hyphen and must not itself become a Python package.
+- **clangd writes are asynchronous.** All JSON-RPC frames now pass through a
+  dedicated writer thread, so a blocked stdin pipe cannot freeze the UI or
+  prevent the reader thread from answering a server request.
+
+### Tests
+
+- Added a package-initializer check to the release resources tests.
+
 ## v2.3.8 — 2026-12-06
 
 ### Fixed

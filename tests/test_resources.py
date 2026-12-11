@@ -63,6 +63,18 @@ class ResourceTests(unittest.TestCase):
         text = _read("Main.sublime-menu")
         self.assertIn('"engine": "libclang"', text)
 
+    def test_release_package_generates_explicit_root_initializer(self):
+        # The repository folder contains a hyphen and cannot itself have a
+        # Python package initializer.  The release workflow must inject a
+        # valid package-root initializer into the CppAssistant.sublime-package
+        # so Sublime loads CppAssistant.py as a child module and registers the
+        # menu commands instead of leaving them greyed out.
+        workflow = _read(os.path.join(".github", "workflows", "tests.yml"))
+        self.assertIn("from . import CppAssistant as _plugin", workflow)
+        self.assertIn("zip -r CppAssistant.sublime-package .", workflow)
+        self.assertIn("rm __init__.py", workflow)
+        self.assertFalse(os.path.exists(os.path.join(ROOT, "__init__.py")))
+
     def test_readme_has_no_changelog_section(self):
         readme = _read("README.md")
         self.assertNotIn("## 更新日志", readme)

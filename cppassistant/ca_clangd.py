@@ -35,6 +35,7 @@ JSON-RPC 通信，把 clangd 的真实语义补全（编译器级准确度）接
 
 import json
 import os
+import queue
 import re
 import shutil
 import subprocess
@@ -676,6 +677,13 @@ class ClangdClient(object):
         self.on_apply_edit = on_apply_edit
         self.proc = None
         self._wlock = threading.Lock()
+        # Outgoing frames are written by one dedicated thread.  Callers
+        # (UI thread, reader thread answering server requests, workers)
+        # only enqueue: blocking on a full stdin pipe while holding a lock
+        # is the classic LSP deadlock (server waits for our response, we
+        # wait for the server to read).
+        self._outq = queue.Queue()
+        self._writer_thread = None
         # Document-sync state (_doc_versions/_doc_texts/_doc_version_counters)
         # is touched from the UI thread (completion) and worker threads
         # (hover/format/rename).  One lock serialises the whole
@@ -728,6 +736,10 @@ class ClangdClient(object):
         t.daemon = True
         self._reader_thread = t
         t.start()
+        w = threading.Thread(target=self._writer_loop)
+        w.daemon = True
+        self._writer_thread = w
+        w.start()
         params = {
             "processId": os.getpid(),
             "rootUri": (path_to_uri(self.root_dir)
@@ -859,8 +871,15 @@ class ClangdClient(object):
                 except Exception:
                     pass
         self._dead.set()
-        thread = self._reader_thread
-        if thread is not None and thread is not threading.current_thread():
+        # Stop the writer thread (after the process is gone, a blocked
+        # write has already failed and the loop exits).
+        try:
+            self._outq.put(None)
+        except Exception:
+            pass
+        for thread in (self._writer_thread, self._reader_thread):
+            if thread is None or thread is threading.current_thread():
+                continue
             try:
                 thread.join(timeout=0.5)
             except Exception:
@@ -869,23 +888,33 @@ class ClangdClient(object):
     # ---- 底层收发 ----
 
     def _write_frame(self, obj):
-        """Write one JSON-RPC frame; return True on success.
+        """Queue one JSON-RPC frame for the writer thread.
 
-        Callers that track a pending request must know that the frame was
-        never sent (pipe closed, process dead) instead of waiting for a
-        response that can never arrive.
+        Returns False when the client is already dead.  Serialization
+        errors still raise in the caller (so a pending entry can be cleaned
+        up), but the pipe write itself never runs on the caller's thread.
         """
+        if self.proc is None or self._dead.is_set():
+            return False
         data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         frame = (u"Content-Length: %d\r\n\r\n"
                  % len(data)).encode("ascii") + data
-        with self._wlock:
-            try:
-                self.proc.stdin.write(frame)
-                self.proc.stdin.flush()
-                return True
-            except Exception:
-                self._dead.set()
-                return False
+        self._outq.put(frame)
+        return True
+
+    def _writer_loop(self):
+        """Write queued frames to clangd's stdin, one at a time."""
+        while True:
+            frame = self._outq.get()
+            if frame is None:
+                break
+            with self._wlock:
+                try:
+                    self.proc.stdin.write(frame)
+                    self.proc.stdin.flush()
+                except Exception:
+                    self._dead.set()
+                    break
 
     def notify(self, method, params):
         if self.proc is None or self._dead.is_set():
@@ -1108,13 +1137,10 @@ class ClangdClient(object):
                 nu = _norm_uri(uri)
                 incoming_version = params.get("version")
                 current_version = None
-                # Snapshot under the lock: the UI/worker threads mutate the
-                # dict while this loop runs, and a concurrent didOpen would
-                # raise "dictionary changed size during iteration" inside
-                # the reader thread.
-                with self._doc_lock:
-                    docs = list(self._doc_versions.items())
-                for doc_uri, doc_version in docs:
+                # Atomic C-level snapshot: the UI/worker threads mutate the
+                # dict, but the reader thread must never block on a lock the
+                # UI thread can hold while writing to clangd's stdin.
+                for doc_uri, doc_version in list(self._doc_versions.items()):
                     if _norm_uri(doc_uri) == nu:
                         current_version = doc_version
                         break
