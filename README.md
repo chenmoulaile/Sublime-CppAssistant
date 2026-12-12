@@ -21,13 +21,13 @@ drives clangd for you.
 
 ---
 
-## 🆕 What's new in 2.3.5
+## 🆕 What's new in 2.3.9
 
 | Change | Why it matters |
 |--------|----------------|
-| **Lint no longer spawns g++ per keystroke** | Instant check debounce 20 → 150 ms, compiler 100 → 350 ms; results stay cached per text hash |
-| **No compile for half-typed members** | `a.pu` stops flashing `has no member named 'pu'` |
-| **`Parse Error ... Unexpected character` fixed** | Multi-line completion details were handed to Sublime's JSON/HTML details renderer; they are single-line now |
+| **Environment self-check (Doctor)** | `CppAssistant: Environment Self-Check (Doctor)` runs ~10 isolated checks (module load mode, command registration, menu overlay, clangd, compiler, Python 3.14 pitfalls, Package Control state) and prints a plain-text report, so a broken install explains itself |
+| **clangd writes moved off the caller's thread** | JSON-RPC frames are queued to a dedicated writer thread; a blocked stdin pipe can no longer freeze the UI or starve the reader thread. If the pipe dies, pending requests wake immediately instead of burning their full timeout |
+| **Explicit package-root initializer** | The release archive ships a package-root `__init__.py`, so `CppAssistant.CppAssistant` and its relative imports resolve cleanly during load |
 
 Full history: [CHANGELOG.md](CHANGELOG.md).
 
@@ -299,7 +299,7 @@ values Sublime would otherwise ignore.
 | `libclang_goto` | `true` | Use libclang for cross-file F12 |
 | `clangd_binary` | `""` | clangd executable; empty = `PATH` |
 | `clangd_args` | `[]` | Extra clangd arguments |
-| `clangd_completion_wait_ms` | `0` | Synchronous wait for clangd; `0` = never block |
+| `clangd_completion_wait_ms` | `40` | Short synchronous wait (ms) for clangd when its preamble is warm, so the first popup is already semantic and never visibly swaps. `0` = never block (async only, first popup is the builtin fallback) |
 | `enable_clangd_style_completion` | `true` | `true` = fuzzy LSP style, `false` = strict prefix |
 
 ### Completion behaviour
@@ -322,7 +322,8 @@ values Sublime would otherwise ignore.
 | `lint_debounce` | `0.1` | Idle seconds before the compiler check |
 | `lint_timeout` | `12` | Compiler timeout in seconds |
 | `enable_pch` | `true` | Build the `bits/stdc++.h` PCH cache |
-| `show_phantoms` | `true` | Inline diagnostic messages |
+| `show_phantoms` | `false` | Inline diagnostic message blocks under each error. Off by default: every diagnostic always gets a squiggle, and messages are shown on demand (hover the error) or in the diagnostics panel. Turn on to also show inline blocks for confirmed (compiler/clangd) errors |
+| `diagnostics_gutter_marker` | `auto` | Gutter icon for confirmed diagnostics. `auto` (default) uses LSP-clangd's own icons (`Packages/LSP/icons/error.png` / `warning.png`) when LSP is installed, otherwise Sublime's built-in `circle` / `dot`. You can also set a built-in name (`dot` / `circle` / `bookmark`), a PNG path, or `""` to disable |
 | `display_language` | `"en"` | `en`, `zh` or `both` |
 | `menu_language` | `"en"` | `en` or `zh`; follows `display_language` |
 | `cxx_standard` | `"c++14"` | Standard for checks and clangd |
@@ -436,7 +437,8 @@ libclang tests, and builds the `.sublime-package` on every tag.
 
 | Issue | Solution |
 |-------|----------|
-| **All commands grayed out / menus dead** | Two causes. (1) `CppAssistant` is listed in `ignored_packages` in `Preferences.sublime-settings` — remove it and restart; a package cannot un-ignore itself. (2) You are still on 2.2.1 or older: those packages shipped no `.python-version`, so current ST4 builds put them on the disabled Python 3.3 host and never load the Python side. Upgrade to **2.3.1+** (`Package Control: Upgrade Package`), or drop `CppAssistant.sublime-package` from the latest release into `Installed Packages/` |
+| **Something is broken and you don't know why** | Run **`CppAssistant: Environment Self-Check (Doctor)`** from the command palette. It runs ~10 isolated checks (module load mode, command registration, menu overlay, clangd, compiler, Python 3.14 pitfalls, Package Control ignore state) and prints a plain-text report |
+| **All commands grayed out / menus dead** | Run the Doctor command above first. Most common cause: `CppAssistant` is listed in `ignored_packages` in `Preferences.sublime-settings` — remove it and restart; a package cannot un-ignore itself |
 | **clangd not found** | Install clangd (`pacman -S mingw-w64-x86_64-clang`, `apt install clangd`, `brew install llvm`) or set `clangd_binary` |
 | **F12 does nothing** | Check the key binding in `Example.sublime-keymap`, or run the command from the palette |
 | **Enter inserts a newline** | Sublime default. Add `{ "keys": ["enter"], "command": "insert", "args": {"characters": "\n"}, "context": [{ "key": "auto_complete_visible" }] }` to your user keymap |

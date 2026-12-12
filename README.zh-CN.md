@@ -18,13 +18,13 @@
 
 ---
 
-## 🆕 2.3.5 更新要点
+## 🆕 2.3.9 更新要点
 
 | 变化 | 为什么重要 |
 |------|-----------|
-| **错误检查不再每次按键都起 g++** | 即时检查防抖 20 → 150ms，编译器检查 100 → 350ms；结果仍按文本哈希缓存 |
-| **成员没敲完时不跑编译器** | `a.pu` 不再闪 `has no member named 'pu'` |
-| **修掉 `Parse Error ... Unexpected character`** | 多行补全详情被交给 Sublime 的 JSON/HTML 渲染器；现在强制单行 |
+| **环境自检（Doctor）** | 命令面板运行 `CppAssistant: Environment Self-Check (Doctor)`，约 10 项独立检查（模块加载方式、命令注册、菜单覆盖包、clangd、编译器、Python 3.14 陷阱、Package Control 状态），输出纯文本报告，安装出问题能自述原因 |
+| **clangd 写入移出调用线程** | JSON-RPC 帧进入专用写线程队列；stdin 管道阻塞不再冻结 UI 或饿死读线程。管道死亡时等待中的请求立刻醒来返回，不再空耗整个超时 |
+| **显式包根初始化器** | Release 压缩包内置包根 `__init__.py`，让 `CppAssistant.CppAssistant` 及其相对导入在加载期正常解析 |
 
 完整历史见 [CHANGELOG.md](CHANGELOG.md)。
 
@@ -273,7 +273,7 @@ git clone https://github.com/chenmoulaile/Sublime-CppAssistant CppAssistant
 | `libclang_goto` | `true` | 热缓存时用 libclang 跨文件 F12 |
 | `clangd_binary` | `""` | clangd 可执行文件；空 = `PATH` |
 | `clangd_args` | `[]` | 传给 clangd 的额外参数 |
-| `clangd_completion_wait_ms` | `0` | 同步等待 clangd 的毫秒数；`0` = 不阻塞 |
+| `clangd_completion_wait_ms` | `40` | preamble 已热时对 clangd 的极短同步等待（毫秒），让首弹窗直接是语义结果、不再跳变。`0` = 不阻塞（纯异步，首弹窗为内置兜底） |
 | `enable_clangd_style_completion` | `true` | `true` = LSP 模糊匹配，`false` = 严格前缀 |
 
 ### 补全行为
@@ -296,7 +296,8 @@ git clone https://github.com/chenmoulaile/Sublime-CppAssistant CppAssistant
 | `lint_debounce` | `0.1` | 输入空闲多少秒后开始编译器检查 |
 | `lint_timeout` | `12` | 编译器单次超时（秒） |
 | `enable_pch` | `true` | 构建 `bits/stdc++.h` PCH 缓存 |
-| `show_phantoms` | `true` | 内联错误提示 |
+| `show_phantoms` | `false` | 每条错误下方的内联消息块。默认关闭：所有诊断始终画波浪线，消息按需显示（悬停错误处）或进诊断面板。开启后会对"已确认级"（编译器/clangd）错误额外显示内联块 |
+| `diagnostics_gutter_marker` | `auto` | 已确认级诊断的行号栏图标。`auto`（默认）在已装 LSP 时直接用 LSP-clangd 的图标（`Packages/LSP/icons/error.png` / `warning.png`），否则退回 Sublime 内置 `circle` / `dot`。也可填内置名（`dot` / `circle` / `bookmark`）、PNG 路径，或 `""` 关闭 |
 | `display_language` | `"en"` | `en` / `zh` / `both` |
 | `menu_language` | `"en"` | `en` 或 `zh`，跟随 `display_language` |
 | `cxx_standard` | `"c++14"` | 检查和 clangd 用的 C++ 标准 |
@@ -405,7 +406,8 @@ CI 会跑 flake8、mypy、Python 3.9 / 3.10 / 3.12 / 3.14 的单元测试、libc
 
 | 问题 | 解决方式 |
 |------|----------|
-| **命令全部灰掉 / 菜单点不动** | 两种原因。(1) `Preferences.sublime-settings` 的 `ignored_packages` 里列了 `CppAssistant`：删掉条目后重启；包无法把自己从忽略列表移除。(2) 还停在 2.2.1 或更早：那些包没有 `.python-version`，新版 ST4 会把插件分到已禁用的 Python 3.3 宿主，Python 代码从未加载。升级到 **2.3.1+**（`Package Control: Upgrade Package`），或把最新 Release 的 `CppAssistant.sublime-package` 放进 `Installed Packages/` |
+| **不知道哪里出问题 / 命令异常** | 命令面板运行 **`CppAssistant: Environment Self-Check (Doctor)`**，约 10 项独立检查并输出纯文本报告，先定位再动手 |
+| **命令全部灰掉 / 菜单点不动** | 先跑上面的 Doctor 自检。最常见原因：`Preferences.sublime-settings` 的 `ignored_packages` 里列了 `CppAssistant`：删掉条目后重启；包无法把自己从忽略列表移除。 |
 | **找不到 clangd** | 安装 clangd（`pacman -S mingw-w64-x86_64-clang`、`apt install clangd`、`brew install llvm`）或设置 `clangd_binary` |
 | **F12 没反应** | 检查 `Example.sublime-keymap` 里的按键，或直接用命令面板 |
 | **回车只是换行** | Sublime 默认行为。用户键位里加 `{ "keys": ["enter"], "command": "insert", "args": {"characters": "\n"}, "context": [{ "key": "auto_complete_visible" }] }` |

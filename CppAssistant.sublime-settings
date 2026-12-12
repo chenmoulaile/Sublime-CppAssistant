@@ -189,7 +189,10 @@
     // temporary .cpp file is created.
     "enable_pch": true,
     // Show inline error phantoms below the error line. / 在报错行下方显示内联错误幽灵
-    "show_phantoms": true,
+    // Off by default: every diagnostic always gets a squiggle + gutter icon, and the
+    // message is shown on demand (hover the error) or in the diagnostics panel.
+    // 默认关闭：所有诊断始终画波浪线 + 行号栏图标，消息按需显示（悬停错误处）或进诊断面板。
+    "show_phantoms": false,
     // Diagnostic display language and completion detail language: / 诊断显示语言与补全详情语言：
     //   "en"   English only (default) /   "en"   仅英文（默认）
     //   "zh"   Chinese only /   "zh"   仅中文

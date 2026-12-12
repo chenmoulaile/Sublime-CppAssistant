@@ -18,6 +18,7 @@
 	{ "caption": "CppAssistant: Edit User Snippets", "command": "ca_edit_user_snippets" },
 	{ "caption": "CppAssistant: Import Snippets", "command": "ca_import_snippets" },
 	{ "caption": "CppAssistant: Validate Settings", "command": "ca_validate_settings" },
+	{ "caption": "CppAssistant: Environment Self-Check (Doctor)", "command": "ca_doctor" },
 	{ "caption": "CppAssistant: Diagnostic Language - Chinese", "command": "ca_set_display_language", "args": { "lang": "zh" } },
 	{ "caption": "CppAssistant: Diagnostic Language - English", "command": "ca_set_display_language", "args": { "lang": "en" } },
 	{ "caption": "CppAssistant: Diagnostic Language - Both", "command": "ca_set_display_language", "args": { "lang": "both" } },

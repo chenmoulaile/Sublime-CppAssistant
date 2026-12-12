@@ -55,6 +55,7 @@ TRANSLATIONS_ZH = {
     "Edit User Snippets": u"编辑用户片段",
     "Import Snippets": u"导入片段",
     "Validate Settings": u"校验设置",
+    "Environment Self-Check (Doctor)": u"环境自检（Doctor）",
     "Settings": u"设置",
     "Key Bindings": u"快捷键",
     "Diagnostic language": u"诊断语言",
@@ -112,6 +113,8 @@ COMMAND_TRANSLATIONS_ZH = {
     u"CppAssistant: Edit User Snippets": u"CppAssistant: 编辑用户片段",
     u"CppAssistant: Import Snippets": u"CppAssistant: 导入片段",
     u"CppAssistant: Validate Settings": u"CppAssistant: 校验设置",
+    u"CppAssistant: Environment Self-Check (Doctor)":
+        u"CppAssistant: 环境自检（Doctor）",
     u"CppAssistant: Diagnostic Language - Chinese": u"CppAssistant: 诊断语言 - 中文",
     u"CppAssistant: Diagnostic Language - English": u"CppAssistant: 诊断语言 - 英文",
     u"CppAssistant: Diagnostic Language - Both": u"CppAssistant: 诊断语言 - 双语",

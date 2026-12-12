@@ -139,6 +139,11 @@
 								"command": "ca_validate_settings"
 							},
 							{
+								"caption": "Environment Self-Check (Doctor)",
+								"id": "cppassistant-doctor",
+								"command": "ca_doctor"
+							},
+							{
 								"caption": "-"
 							},
 							{

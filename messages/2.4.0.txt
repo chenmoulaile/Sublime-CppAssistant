@@ -1,0 +1,19 @@
+CppAssistant 2.4.0
+
+- New: "CppAssistant: Environment Self-Check (Doctor)" runs about ten isolated
+  environment checks and prints a plain-text report, so a broken install
+  explains itself. It also reports the installed version.
+- Already-open C++ files are now analysed on startup, so diagnostics appear
+  without editing the file first.
+- Completion shows semantic results in the first popup when clangd is warm,
+  instead of the builtin fallback that then swaps to clangd results.
+- Diagnostics are squiggle-first: the message is shown on hover or in the
+  diagnostics panel, and inline message blocks are off by default.
+- Gutter icons use LSP's icons when LSP is installed (built-in fallback
+  otherwise).
+- Fixed: a dead clangd pipe no longer makes every request wait out its full
+  timeout (sluggish, unresponsive diagnostics).
+- Fixed: squiggles now cover the whole identifier, so push_back is underlined
+  in full instead of only push.
+
+See CHANGELOG.md for details.

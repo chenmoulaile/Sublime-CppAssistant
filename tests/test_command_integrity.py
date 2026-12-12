@@ -110,6 +110,15 @@ class RunCommandIntegrityTests(unittest.TestCase):
                 owners[cmd] = name
         self.assertEqual(dup, [])
 
+    def test_doctor_command_is_registered(self):
+        """环境自检命令（ca_doctor）必须同时具备命令类与资源文件入口，
+        否则用户无法一键拿到真机诊断证据。"""
+        self.assertIn("ca_doctor", _defined_commands())
+        palette = _read(os.path.join(ROOT, "CppAssistant.sublime-commands"))
+        self.assertIn('"ca_doctor"', palette)
+        menu = _read(os.path.join(ROOT, "Main.sublime-menu"))
+        self.assertIn('"ca_doctor"', menu)
+
 
 if __name__ == "__main__":
     unittest.main()

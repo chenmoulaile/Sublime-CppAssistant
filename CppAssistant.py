@@ -37,6 +37,7 @@ import sublime_plugin
 # 审查意见），也没有必要。
 from .cppassistant import ca_clangd  # noqa: E402
 from .cppassistant import ca_config  # noqa: E402
+from .cppassistant import ca_doctor  # noqa: E402
 from .cppassistant import ca_engine  # noqa: E402
 from .cppassistant import ca_filters  # noqa: E402
 from .cppassistant import ca_fast  # noqa: E402
@@ -47,6 +48,10 @@ from .cppassistant import ca_template_packs  # noqa: E402
 from .cppassistant import ca_user_snippets  # noqa: E402
 from .cppassistant.ca_stdlib_data import (  # noqa: E402
     SNIPPETS, en_detail, PBDS_HEADERS)
+
+# 插件版本（单一事实来源）。doctor 用它报告"当前实际加载的代码版本"，
+# 与 messages.json 的最高版本键、CHANGELOG 保持一致；发版时同步 bump。
+PLUGIN_VERSION = "2.4.0"
 
 
 def _hidden_window_startupinfo():
@@ -1516,10 +1521,11 @@ class CaEventListener(sublime_plugin.EventListener):
                                                  dicts)
                     return dicts
                 return None
-        # 默认完全异步：UI 线程零阻塞，首弹窗为内置数据库结果，clangd
-        # 结果到达后自动刷新（on_arrival -> _maybe_refresh_popup）。
-        # 需要更准的首弹窗可把 clangd_completion_wait_ms 调大。
-        wait_ms = int(_s("clangd_completion_wait_ms", 0) or 0)
+        # 语义优先 + 稳定弹窗：preamble 已热时先做一次极短同步等待
+        # （clangd_completion_wait_ms，默认 40ms，低于弹窗感知阈值），
+        # 命中就直接返回语义结果——首弹窗即准确，不再"先内置再跳变成
+        # clangd"。只有超时/冷启动才退回"内置兜底 + 异步刷新"。
+        wait_ms = int(_s("clangd_completion_wait_ms", 40) or 0)
 
         def on_arrival(parsed):
             if not parsed:
@@ -1542,15 +1548,25 @@ class CaEventListener(sublime_plugin.EventListener):
             client.completion(fname, text, off, timeout=0,
                               on_arrival=on_arrival)
             return None
+        # preamble 已热：同步优先（不带 on_arrival，命中即同步返回，
+        # 首弹窗就是语义结果，不会二次跳变）。
         parsed = client.completion(fname, text, off,
-                                   timeout=wait_ms / 1000.0,
-                                   on_arrival=on_arrival)
-        if not parsed:
-            return None  # 本次先弹内置数据库兜底，clangd 结果到了再刷新
-        dicts = _snippet_items_for_prefix(prefix) + parsed
-        _attach_pbds_includes(dicts)
-        _stash_includes(view, dicts)
-        return dicts
+                                   timeout=wait_ms / 1000.0)
+        if parsed:
+            with _clangd_state_lock:
+                cache[key] = parsed
+                if len(cache) > 32:
+                    for k in list(cache.keys())[:-32]:
+                        cache.pop(k, None)
+            dicts = _snippet_items_for_prefix(prefix) + parsed
+            _attach_pbds_includes(dicts)
+            _stash_includes(view, dicts)
+            return dicts
+        # 同步等待超时（或用户显式设 clangd_completion_wait_ms=0 不阻塞）：
+        # 本次先弹内置兜底，再发纯异步请求，clangd 结果到达后刷新弹窗。
+        client.completion(fname, text, off, timeout=0,
+                          on_arrival=on_arrival)
+        return None
 
     # ---- 语法检查触发 ----
     def on_load_async(self, view):
@@ -1714,15 +1730,23 @@ class CaEventListener(sublime_plugin.EventListener):
         self._maybe_lint(view, debounce=True)
         self._maybe_signature_help(view)
 
-    # ---- hover 悬停文档 ----
-    def on_hover_async(self, view, point, hover_zone):
+    # ---- hover 悬停（诊断消息 + clangd 文档）----
+    def on_hover(self, view, point, hover_zone):
+        # 参考 LSP-clangd（documents.py:on_hover）：用同步 on_hover（UI 线程）。
+        # 诊断弹窗是本地即时操作、无需 IO；clangd 文档悬停走 run_hover，其内部
+        # 会读词后跳到 worker 线程做 IO，不阻塞 UI。
+        # （早期用 on_hover_async + set_timeout，悬停事件高频触发时弹窗不稳定。）
         try:
-            if hover_zone != 1:  # 仅正文区
+            if hover_zone != 1:  # 仅正文区（sublime.HOVER_TEXT）
                 return
             if not _is_cpp(view):
                 return
-            sublime.set_timeout(
-                lambda: run_hover(view, point), 0)
+            # 悬停到诊断上：先弹诊断消息（本地、即时），不走 clangd 往返。
+            if _diag_at_point(view, point):
+                _show_diag_popup(view, point)
+                return
+            # 否则走 clangd 文档悬停。
+            run_hover(view, point)
         except Exception as e:
             _log_error("hover trigger", e)
 
@@ -2022,6 +2046,36 @@ def _announce_engine_mode():
         _log_error("announce engine mode", e)
 
 
+def _lint_open_views():
+    """启动时为已打开（会话恢复）的 C++ 视图做一次初始分析。
+
+    Sublime 在插件加载前就已恢复会话里的文件，这些视图不会触发
+    on_load_async；on_activated_async 也只预热 clangd/状态栏、不做诊断。
+    不主动遍历的话，用户不编辑就永远看不到诊断。
+    """
+    try:
+        for window in (sublime.windows() or []):
+            for view in (window.views() or []):
+                try:
+                    if not _is_cpp(view):
+                        continue
+                    if not _s("enable_linting", True):
+                        continue
+                    # 即时基础层（纯 Python，毫秒级）
+                    if _s("instant_basic_check", True):
+                        run_basic_check(view)
+                    # 完整层：clangd 模式预热文档触发 publishDiagnostics，
+                    # compiler 模式直接跑编译器检查。
+                    if str(_s("lint_engine", "compiler")) == "clangd":
+                        _warm_clangd_document(view)
+                    else:
+                        run_lint(view)
+                except Exception:
+                    continue
+    except Exception as e:
+        _log_error("initial lint open views", e)
+
+
 def plugin_loaded():
     # 后台预热 PCH 和编译器 include 路径。设置全部按需从 API 读取，
     # 缓存按设置签名自愈，因此不需要 add_on_change 监听。
@@ -2039,6 +2093,9 @@ def plugin_loaded():
     # 当前补全引擎写一行到 console：纯本地模式下列表里看不到 clangd，
     # 需要让用户知道怎么切回去。
     sublime.set_timeout(_announce_engine_mode, 1000)
+    # 会话恢复的文件在插件加载前就已打开，不会触发 on_load_async；
+    # 主动为已打开的 C++ 视图做一次初始分析（否则用户不编辑就无诊断）。
+    sublime.set_timeout(_lint_open_views, 600)
 
 
 # ---------------------------------------------------------------------------
@@ -2781,14 +2838,33 @@ def render_diagnostics(view_id):
     diags.sort(key=lambda x: (x["line"], x["col"]))
     _diag_items[view.id()] = diags
 
+    # ---- 诊断显示：波浪线优先、消息按需 ----
+    # 始终画波浪线（便宜、即时、不挤代码）。内联 phantom 只给"已确认级"
+    # (编译器/clangd)，且默认关闭（show_phantoms=false）——每行都塞一个
+    # phantom 会把代码顶下去、打字时刷屏。即时基础级(tier=basic) 是启发式
+    # 猜测，只画波浪线、绝不出 phantom，与确认级在视觉上区分开。
+    # 消息按需：悬停任意错误弹出消息（on_hover_async）；完整列表进诊断面板
+    # (_diag_store) + 状态栏计数。
     err_regions = []
     warn_regions = []
+    prov_err_regions = []    # 即时基础级（猜测）：只画波浪线
+    prov_warn_regions = []
     phantoms = []
     panel_lines = []
     n_err = n_warn = 0
     max_pt = view.size()
     lang = _display_language()
     compiler_stale = bool(st.get("compiler_stale"))
+    show_ph = bool(_s("show_phantoms", False))
+    # gutter 图标（参考 LSP-clangd）：优先用 LSP 的 PNG 图标
+    # （Packages/LSP/icons/error.png | warning.png，已装 LSP 时），否则退回
+    # ST 内置 icon 名（dot/circle/bookmark，单色）。只给"已确认级"画图标；
+    # 即时基础级是猜测，保持只有波浪线。设 diagnostics_gutter_marker=""
+    # 可整体关闭。详见 _gutter_icons()。
+    marker = _s("diagnostics_gutter_marker", "auto")
+    err_icon, warn_icon = _gutter_icons(marker)
+    err_icon_regions = []
+    warn_icon_regions = []
 
     for d in diags:
         ln = max(int(d["line"]) - 1, 0)
@@ -2804,30 +2880,36 @@ def render_diagnostics(view_id):
         line_end = view.line(pt).b
         limit = min(line_end, pt + 80)
         tail = view.substr(sublime.Region(pt, limit))
-        # [^\W_] 等价于 str.isalnum() 的逐字符判断（Unicode 字母数字，
-        # 但不含下划线），与原逐字符 substr 行为完全一致。
-        m = re.match(r"[^\W_]+", tail)
+        # \w 匹配标识符字符（字母/数字/下划线，含 Unicode），保证像
+        # push_back / my_var 这类带下划线的标识符被完整画上波浪线。
+        # （旧实现用 [^\W_]+ 排除了下划线，push_back 只画到 push 就停了。）
+        m = re.match(r"\w+", tail)
         end = pt + (m.end() if m else 1)
         if end > max_pt:
             end = max_pt
         region = sublime.Region(pt, end)
         is_err = d.get("sev_en") in ("error", "fatal error")
+        provisional = d.get("tier") == "basic"
         if is_err:
-            err_regions.append(region)
             n_err += 1
+            (prov_err_regions if provisional else err_regions).append(region)
         else:
-            warn_regions.append(region)
             n_warn += 1
+            (prov_warn_regions if provisional else warn_regions).append(region)
+        # gutter 图标只给已确认级（即时基础级是猜测，保持只有波浪线）
+        if not provisional and (err_icon or warn_icon):
+            (err_icon_regions if is_err else warn_icon_regions).append(region)
 
         # 语言在渲染时才决定：诊断缓存因此与 display_language 无关
         text = ca_engine.format_message(d.get("msg"), d.get("zh"), lang)
-        if d.get("tier") == "basic":
+        if provisional:
             text = u"%s %s" % (_BASIC_TAG[lang], text)
         elif compiler_stale:
             text += _STATUS_STALE[lang]
         icon = u"\u2716" if is_err else u"\u26a0"
         color = "redish" if is_err else "yellowish"
-        if _s("show_phantoms", True) and len(phantoms) < 40:
+        # 内联 phantom：仅确认级 + 用户显式开启（默认关，消息走悬停/面板）
+        if show_ph and not provisional and len(phantoms) < 40:
             # 诊断里经常出现 std::vector<int>、& 等 HTML 敏感字符，
             # 不转义会被 phantom 当成标签解析。
             html_text = _html_escape(text).replace("\n", "<br>")
@@ -2851,19 +2933,44 @@ def render_diagnostics(view_id):
 
     flags = (sublime.DRAW_SQUIGGLY_UNDERLINE | sublime.DRAW_NO_FILL |
              sublime.DRAW_NO_OUTLINE)
-    view.erase_regions("ca_errors")
-    view.erase_regions("ca_warnings")
+    for key in ("ca_errors", "ca_warnings",
+                "ca_prov_errors", "ca_prov_warnings"):
+        view.erase_regions(key)
     if err_regions:
         view.add_regions("ca_errors", err_regions, "region.redish", "", flags)
     if warn_regions:
         view.add_regions("ca_warnings", warn_regions, "region.yellowish",
                          "", flags)
+    # 即时基础级：只画波浪线（与确认级同色但独立 region，不出 phantom，
+    # 视觉上更轻，暗示"这是即时猜测，编译器尚未确认"）
+    if prov_err_regions:
+        view.add_regions("ca_prov_errors", prov_err_regions, "region.redish",
+                         "", flags)
+    if prov_warn_regions:
+        view.add_regions("ca_prov_warnings", prov_warn_regions,
+                         "region.yellowish", "", flags)
+    # gutter 图标：独立 region（参考 LSP：图标与波浪线分开画），用内置 icon
+    # 名 + LSP 的 DIAGNOSTIC_ICON_FLAGS（不进 minimap、无填充/描边、不进撤销栈）。
+    # 用 getattr 防御：个别 ST 版本若未在模块级暴露 NO_UNDO/HIDE_ON_MINIMAP，
+    # 退化为 0（无副作用），绝不因缺常量而让整段渲染抛错。
+    icon_flags = (getattr(sublime, "HIDE_ON_MINIMAP", 0) |
+                  getattr(sublime, "DRAW_NO_FILL", 0) |
+                  getattr(sublime, "DRAW_NO_OUTLINE", 0) |
+                  getattr(sublime, "NO_UNDO", 0))
+    for key in ("ca_errors_icon", "ca_warnings_icon"):
+        view.erase_regions(key)
+    if err_icon_regions and err_icon:
+        view.add_regions("ca_errors_icon", err_icon_regions, "region.redish",
+                         err_icon, icon_flags)
+    if warn_icon_regions and warn_icon:
+        view.add_regions("ca_warnings_icon", warn_icon_regions,
+                         "region.yellowish", warn_icon, icon_flags)
 
     ps = _phantom_sets.get(view.id())
-    if ps is None or not _s("show_phantoms", True):
+    if ps is None or not show_ph:
         if ps is not None:
             ps.update([])
-    if _s("show_phantoms", True):
+    if show_ph:
         if ps is None:
             ps = sublime.PhantomSet(view, "ca")
             _phantom_sets[view.id()] = ps
@@ -2994,6 +3101,95 @@ class CaSignaturePopupCommand(sublime_plugin.TextCommand):
             _clangd_state["sig_active"] = True
         except Exception as e:
             _log_error("signature popup", e)
+
+
+def _diag_at_point(view, point):
+    """返回 point 所在行的诊断（按行宽松匹配：悬停该行任意处都能看消息）。
+
+    早期实现要求鼠标精确落在出错词的 region 内，悬停在波浪线/行内其它
+    位置就匹配不到（表现为"鼠标放上去没弹窗"）。改为按行匹配后，只要
+    悬停在有诊断的那一行就弹出该行全部诊断（上限 5 条）。
+    只在 UI 线程调用（view 的 rowcol 非线程安全）。
+    """
+    try:
+        diags = _diag_items.get(view.id()) or []
+    except Exception:
+        return []
+    if not diags:
+        return []
+    try:
+        row = view.rowcol(point)[0]
+    except Exception:
+        return []
+    out = []
+    for d in diags:
+        try:
+            if max(int(d["line"]) - 1, 0) == row:
+                out.append(d)
+        except Exception:
+            continue
+    return out
+
+
+def _gutter_icons(marker):
+    """返回 (错误图标, 警告图标)；空串表示不画该级 gutter 图标。
+
+    优先用 LSP-clangd 的 PNG（Packages/LSP/icons/error.png | warning.png，
+    已装 LSP 时），否则退回 ST 内置 icon 名（dot/circle/bookmark，单色）。
+    marker（diagnostics_gutter_marker）：
+      ""       → 都关闭
+      "auto"   → 有 LSP 用其 PNG，否则内置 circle/dot（默认）
+      内置名    → 错误用它、警告用 dot
+      PNG 路径  → 错误与警告都用它
+    """
+    if not isinstance(marker, str):
+        marker = "auto"
+    if marker == "":
+        return ("", "")
+
+    def _lsp_png(name):
+        try:
+            if sublime is not None and hasattr(sublime, "find_resources"):
+                for h in (sublime.find_resources(name) or []):
+                    if h.startswith("Packages/LSP/icons/"):
+                        return h
+        except Exception:
+            pass
+        return None
+
+    if "/" in marker or marker.endswith(".png"):
+        return (marker, marker)
+    if marker in ("dot", "circle", "bookmark"):
+        return (marker, "dot")
+    # auto / 未知值：优先 LSP 的 PNG，否则内置名
+    return (_lsp_png("error.png") or "circle",
+            _lsp_png("warning.png") or "dot")
+
+
+def _show_diag_popup(view, point):
+    """悬停到诊断上：弹出该处诊断消息（本地、即时，不走 clangd 往返）。"""
+    try:
+        if not view.is_valid():
+            return
+        diags = _diag_at_point(view, point)
+        if not diags:
+            return
+        lang = _display_language()
+        parts = [_POPUP_STYLE]
+        for d in diags[:5]:
+            text = ca_engine.format_message(d.get("msg"), d.get("zh"), lang)
+            is_err = d.get("sev_en") in ("error", "fatal error")
+            tag = _SEV_TAG[lang][bool(is_err)]
+            provisional = d.get("tier") == "basic"
+            head = u"%s%s" % (tag, _BASIC_TAG[lang] if provisional else u"")
+            loc = _loc_str(lang, d.get("line"), d.get("col"))
+            parts.append(u'<div><b>%s</b> %s</div><pre>%s</pre>' % (
+                _html_escape(head), _html_escape(loc), _html_escape(text)))
+        view.show_popup(u"".join(parts), sublime.HIDE_ON_MOUSE_MOVE_AWAY,
+                        location=point, max_width=640)
+        _clangd_state["sig_active"] = False
+    except Exception as e:
+        _log_error("diag hover popup", e)
 
 
 def run_hover(view, point):
@@ -3576,14 +3772,14 @@ class CaTogglePhantomsCommand(sublime_plugin.ApplicationCommand):
     """显示/隐藏行内幽灵提示条（状态栏与波浪线不受影响）。"""
 
     def run(self):
-        new = not bool(_s("show_phantoms", True))
+        new = not bool(_s("show_phantoms", False))
         _set_setting("show_phantoms", new)
         _refresh_cpp_views()
         sublime.status_message("[CppAssistant] inline phantoms: %s" %
                                ("on" if new else "off"))
 
     def is_checked(self):
-        return bool(_s("show_phantoms", True))
+        return bool(_s("show_phantoms", False))
 
 
 # ---------------------------------------------------------------------------
@@ -5770,3 +5966,34 @@ class CaTypeHierarchyCommand(CaCallHierarchyCommand):
 
     def _fetch(self, client, method, raw):
         return client.type_hierarchy(method, raw, timeout=3.0)
+
+
+class CaDoctorCommand(sublime_plugin.WindowCommand):
+    """环境自检（doctor）：一条命令把"为什么跑不起来 / 命令为什么灰显"的
+    常见原因全查一遍，输出到独立只读视图，方便一键采集真机环境信息。
+
+    参考 Algorithm Competition Assistant 的 cph_doctor 思路。只读取状态、
+    不修改任何设置或文件。
+    """
+
+    OUTPUT_TITLE = "CppAssistant Doctor"
+
+    def run(self):
+        report = ca_doctor.collect()
+        view = self.window.new_file()
+        view.set_name(self.OUTPUT_TITLE)
+        view.set_scratch(True)
+        view.set_read_only(False)
+        view.run_command("ca_doctor_insert", {"text": report})
+        view.set_read_only(True)
+        view.set_syntax_file("Packages/Text/Plain text.tmLanguage")
+
+    def is_enabled(self):
+        return True
+
+
+class CaDoctorInsertCommand(sublime_plugin.TextCommand):
+    """把 doctor 报告写入视图（run_command 编辑入口，UI 线程安全）。"""
+
+    def run(self, edit, text=""):
+        self.view.insert(edit, 0, text)

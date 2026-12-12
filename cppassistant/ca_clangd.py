@@ -914,6 +914,11 @@ class ClangdClient(object):
                     self.proc.stdin.flush()
                 except Exception:
                     self._dead.set()
+                    # Wake every pending request now: the frame(s) we were
+                    # writing (and anything still queued) will never reach
+                    # the server, so waiting callers must not burn their
+                    # full timeout on a response that can never arrive.
+                    self._wake_all_pending()
                     break
 
     def notify(self, method, params):
@@ -1052,9 +1057,14 @@ class ClangdClient(object):
             buf.extend(chunk)
         return bytes(buf)
 
-    def _on_exit(self):
-        self._dead.set()
-        self._ready.set()  # 让等待者立刻醒来并拿到 None
+    def _wake_all_pending(self):
+        """Wake every pending request with no response (client is dead).
+
+        Must be called whenever the client becomes dead *after* requests
+        are already registered in ``_pending``: each waiter's ``event`` is
+        set so ``request_full``/``completion`` return immediately instead
+        of burning their full timeout on a response that can never arrive.
+        """
         with self._pending_lock:
             pending = list(self._pending.values())
             self._pending.clear()
@@ -1065,6 +1075,11 @@ class ClangdClient(object):
                     ev.set()
             except Exception:
                 pass
+
+    def _on_exit(self):
+        self._dead.set()
+        self._ready.set()  # 让等待者立刻醒来并拿到 None
+        self._wake_all_pending()
 
     def _respond(self, rid, result):
         """回复服务器反向请求（workspace/configuration / applyEdit 等）。"""

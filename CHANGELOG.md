@@ -3,6 +3,40 @@
 All notable changes to CppAssistant are documented here. The project follows
 semantic versioning; Package Control installs the newest tag.
 
+## v2.4.0 — 2026-12-12
+
+### Added
+
+- **Environment self-check (Doctor).** `CppAssistant: Environment Self-Check
+  (Doctor)` runs about ten isolated checks (plugin load mode, command
+  registration, menu overlay, clangd, compiler, Python 3.14 pitfalls, Package
+  Control ignore state, installed version) and prints a plain-text report, so
+  a broken install explains itself.
+- **Startup analysis.** Already-open (session-restored) C++ views are analysed
+  on load, so diagnostics appear without editing the file first.
+
+### Changed
+
+- **Completion is semantic-first with a stable popup.** When clangd's preamble
+  is warm the first popup already carries semantic results (short synchronous
+  wait, `clangd_completion_wait_ms` default `0` → `40`), instead of showing the
+  builtin fallback and then swapping to clangd results.
+- **Diagnostics are squiggle-first, message-on-demand.** Every diagnostic always
+  gets a squiggle and a gutter icon; the message is shown on hover or in the
+  diagnostics panel. Inline message blocks are now off by default
+  (`show_phantoms` default `true` → `false`).
+- **Gutter icons use LSP's icons.** `diagnostics_gutter_marker` (default `auto`)
+  uses `Packages/LSP/icons/error.png` / `warning.png` when LSP is installed and
+  falls back to Sublime's built-in `circle` / `dot` otherwise.
+
+### Fixed
+
+- **clangd dead-pipe no longer burns request timeouts.** When the writer thread
+  fails, all pending requests are woken immediately instead of each waiting out
+  its full timeout (the cause of sluggish, unresponsive diagnostics).
+- **Squiggles cover the whole identifier.** The region no longer stops at an
+  underscore, so `push_back` is underlined in full instead of only `push`.
+
 ## v2.3.9 — 2026-12-11
 
 ### Fixed
