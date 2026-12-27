@@ -10,3 +10,5 @@ htmlcov/
 Thumbs.db
 .omo/
 .codegraph/
+.zcode/
+*.bak-*

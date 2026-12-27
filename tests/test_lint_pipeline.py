@@ -505,8 +505,9 @@ class LintPipelineTests(unittest.TestCase):
             self._wait_for(lambda: self.m._lint_state[view.id()].get(
                 "compiler_status") == "timeout")
         self.assertEqual(self.m._lint_state[view.id()]["compiler"], [old])
-        self.assertIn("timed out", view.status["ca_diag"].lower())
-        self.assertNotIn("no syntax errors", view.status["ca_diag"].lower())
+        status_key = self.m.ca_ui.STATUS_KEY
+        self.assertIn("timed out", view.status[status_key].lower())
+        self.assertNotIn("no syntax errors", view.status[status_key].lower())
 
     def test_successful_compiler_result_clears_stale_state(self):
         src = "int main() {}\n"
@@ -606,9 +607,218 @@ class LintPipelineTests(unittest.TestCase):
             self.m._lint_work(view.id(), src, tempfile.gettempdir(),
                               view.file_name(), gen, ("no-compiler-clean",))
             self._drain_ui()
-        status = view.status.get("ca_diag", "")
+        status = view.status.get(self.m.ca_ui.STATUS_KEY, "")
         self.assertIn("basic checks only", status)
         self.assertNotEqual(status.strip(), "")
+
+
+class Wp5DiagnosticTypeTests(unittest.TestCase):
+    """WP5：Diagnostic 具名类型与 _commit_compiler_diags 抽取。"""
+
+    @classmethod
+    def setUpClass(cls):
+        LintPipelineTests.setUpClass()
+        cls.m = LintPipelineTests.m
+
+    @classmethod
+    def tearDownClass(cls):
+        LintPipelineTests.tearDownClass()
+
+    def setUp(self):
+        LintPipelineTests.setUp(self)
+        self.m = self.__class__.m
+
+    def tearDown(self):
+        LintPipelineTests.tearDown(self)
+
+    def test_diagnostic_has_named_fields_and_dict_access(self):
+        from cppassistant import ca_types
+        d = ca_types.Diagnostic(line=3, col=7, sev_en="error", code="-Wunused",
+                                msg="unused variable 'x'", zh="未使用变量 x",
+                                tier="compiler")
+        self.assertEqual(d.line, 3)
+        self.assertEqual(d.col, 7)
+        self.assertEqual(d.sev_en, "error")
+        self.assertEqual(d.code, "-Wunused")
+        self.assertEqual(d["line"], 3)
+        self.assertEqual(d["msg"], "unused variable 'x'")
+        self.assertEqual(d.get("zh"), "未使用变量 x")
+        self.assertEqual(d.get("missing", "fallback"), "fallback")
+        self.assertIn("tier", d)
+
+    def test_diagnostic_defaults_for_optional_fields(self):
+        from cppassistant import ca_types
+        d = ca_types.Diagnostic(line=1, col=1, msg="boom")
+        self.assertEqual(d.ctx, "")
+        self.assertEqual(d.ctx_zh, "")
+        self.assertEqual(d.notes, [])
+        self.assertEqual(d.tier, "basic")
+        self.assertEqual(d.file, "")
+        self.assertEqual(d.sev, 0)
+
+    def test_commit_compiler_diags_drops_stale_generation(self):
+        vid = 424242
+        self.m._lint_gen[vid] = 5
+        out = self.m._commit_compiler_diags(
+            vid, 4, "int main(){}\n", [], "ok", ("k",))
+        self.assertIsNone(out)
+        self.assertNotIn(vid, self.m._lint_state)
+        self.assertNotIn(vid, self.m._LINT_CACHE)
+
+    def test_commit_compiler_diags_writes_state_and_schedules_render(self):
+        vid = 434343
+        self.m._lint_gen[vid] = 7
+        src = "int main(){}\n"
+        diags = [self.m._basic_diags([(1, 0, "error", "e", "e")])[0]]
+        scheduled = []
+        orig = sys.modules["sublime"].set_timeout
+        sys.modules["sublime"].set_timeout = lambda fn, ms=0: scheduled.append(fn)
+        try:
+            self.assertIsNone(self.m._commit_compiler_diags(
+                vid, 7, src, diags, "basic_only", ("k",)))
+            for fn in scheduled:
+                fn()
+        finally:
+            sys.modules["sublime"].set_timeout = orig
+        st = self.m._lint_state[vid]
+        self.assertEqual(st["compiler"], diags)
+        self.assertFalse(st["compiler_stale"])
+        self.assertEqual(st["compiler_status"], "basic_only")
+        self.assertEqual(self.m._LINT_CACHE[vid][0], ("k",))
+        self.assertEqual(self.m._LINT_CACHE[vid][2], "basic_only")
+
+
+class Wp4DiagnosticSlotTests(unittest.TestCase):
+    """WP4：clangd/compiler 分槽、诚实 stale、合并优先级与 region 指纹。"""
+
+    @classmethod
+    def setUpClass(cls):
+        LintPipelineTests.setUpClass()
+        cls.m = LintPipelineTests.m
+
+    @classmethod
+    def tearDownClass(cls):
+        LintPipelineTests.tearDownClass()
+
+    _diag = staticmethod(LintPipelineTests._diag)
+
+    def setUp(self):
+        LintPipelineTests.setUp(self)
+        self.m = self.__class__.m
+
+    def tearDown(self):
+        LintPipelineTests.tearDown(self)
+
+    def _render(self, view):
+        with mock.patch.object(self.m, "_view_by_id", return_value=view):
+            self.m.render_diagnostics(view.id())
+
+    def test_clangd_push_does_not_overwrite_compiler_slot(self):
+        view = _FakeView("int main() { return 0; }")
+        self.settings.set("lint_engine", "clangd")
+        comp = self._diag(1, 1, "old compiler error")
+        self.m._lint_state[view.id()] = {"compiler": [comp]}
+        client = mock.Mock()
+        client.diagnostics_for.return_value = [(0, 4, 1, "use of undeclared identifier 'x'")]
+        self.m._clangd_state["client"] = client
+        with mock.patch.object(self.m, "_view_for_uri", return_value=view):
+            self.m._apply_clangd_diagnostics_ui("file:///t.cpp")
+        st = self.m._lint_state[view.id()]
+        self.assertEqual(st["compiler"], [comp])
+        self.assertEqual(len(st["clangd"]), 1)
+        self.assertEqual(st["clangd"][0]["line"], 1)
+        self.assertEqual(st["clangd"][0]["col"], 5)
+
+    def test_same_position_confirmed_diags_prefer_clangd(self):
+        view = _FakeView("int main() { return 0; }")
+        comp = self._diag(1, 5, "compiler msg")
+        cl = self._diag(1, 5, "clangd msg")
+        self.m._lint_state[view.id()] = {"compiler": [comp], "clangd": [cl]}
+        self._render(view)
+        self.assertEqual(self.m._diag_items[view.id()], [cl])
+
+    def test_dead_clangd_client_marks_diagnostics_stale(self):
+        view = _FakeView("int main() { return 0; }")
+        self.settings.set("lint_engine", "clangd")
+        self.m._lint_state[view.id()] = {
+            "clangd": [self._diag(1, 1, "err")], "compiler_stale": False}
+        dead = mock.Mock()
+        dead.is_ready.return_value = False
+        self.m._clangd_state["client"] = dead
+        self._render(view)
+        status = view.status.get(self.m.ca_ui.STATUS_KEY, "")
+        self.assertIn("stale", status)
+
+    def test_clangd_push_older_than_30s_marks_stale(self):
+        view = _FakeView("int main() { return 0; }")
+        self.settings.set("lint_engine", "clangd")
+        self.m._lint_state[view.id()] = {
+            "clangd": [self._diag(1, 1, "err")], "compiler_stale": False}
+        ready = mock.Mock()
+        ready.is_ready.return_value = True
+        self.m._clangd_state["client"] = ready
+        self.m._CLANGD_PUSH_AT[view.id()] = time.time() - 31.0
+        self._render(view)
+        status = view.status.get(self.m.ca_ui.STATUS_KEY, "")
+        self.assertIn("stale", status)
+
+    def test_fresh_clangd_push_is_not_stale(self):
+        view = _FakeView("int main() { return 0; }")
+        self.settings.set("lint_engine", "clangd")
+        self.m._lint_state[view.id()] = {
+            "clangd": [self._diag(1, 1, "err")], "compiler_stale": False}
+        ready = mock.Mock()
+        ready.is_ready.return_value = True
+        self.m._clangd_state["client"] = ready
+        self.m._CLANGD_PUSH_AT[view.id()] = time.time()
+        self._render(view)
+        status = view.status.get(self.m.ca_ui.STATUS_KEY, "")
+        self.assertNotIn("stale", status)
+
+    def test_render_fingerprint_skips_unchanged_add_regions(self):
+        view = _FakeView("int main() { return 0; }")
+        self.m._lint_state[view.id()] = {
+            "compiler": [self._diag(1, 5, "err")]}
+        self._render(view)
+        calls = []
+        orig_add = view.add_regions
+        orig_erase = view.erase_regions
+
+        def add(key, regions, *args):
+            calls.append(("add", key))
+            return orig_add(key, regions, *args)
+
+        def erase(key):
+            calls.append(("erase", key))
+            return orig_erase(key)
+
+        view.add_regions = add
+        view.erase_regions = erase
+        self.m._CLANGD_PUSH_AT[view.id()] = time.time()
+        self._render(view)
+        self.assertEqual(calls, [])
+
+    def test_clangd_diagnostics_apply_is_debounced(self):
+        self.settings.set("lint_engine", "clangd")
+        self.m._CLANGD_DIAG_TIMERS.clear()
+        self.m._CLANGD_DIAG_SEEN.clear()
+        fired = []
+
+        class _RecTimer(_FakeTimer):
+            def start(self):
+                fired.append(self)
+
+        with mock.patch.object(self.m.threading, "Timer", _RecTimer):
+            self.m._apply_clangd_diagnostics("file:///a.cpp", version=3)
+            self.m._apply_clangd_diagnostics("file:///a.cpp", version=4)
+        self.assertEqual(len(self.m._CLANGD_DIAG_TIMERS), 1)
+        self.assertTrue(fired[0].cancelled)
+        # 版本号去重：已应用版本不重复排队
+        self.m._CLANGD_DIAG_TIMERS.clear()
+        self.m._CLANGD_DIAG_SEEN["file:///a.cpp"] = [4]
+        with mock.patch.object(self.m.threading, "Timer", _RecTimer):
+            self.m._apply_clangd_diagnostics("file:///a.cpp", version=4)
+        self.assertEqual(self.m._CLANGD_DIAG_TIMERS, {})
 
 
 if __name__ == "__main__":

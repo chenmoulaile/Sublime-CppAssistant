@@ -1,52 +1,188 @@
 [
-	{ "caption": "CppAssistant: Format Document (jiangly style)", "command": "ca_format_document" },
-	{ "caption": "CppAssistant: Format Selection", "command": "ca_format_selection" },
-	{ "caption": "CppAssistant: Go to Definition", "command": "ca_goto_definition" },
-	{ "caption": "CppAssistant: Code Actions", "command": "ca_code_actions" },
-	{ "caption": "CppAssistant: Rename Symbol", "command": "ca_rename" },
-	{ "caption": "CppAssistant: Find References", "command": "ca_find_references" },
-	{ "caption": "CppAssistant: Call Hierarchy", "command": "ca_call_hierarchy" },
-	{ "caption": "CppAssistant: Type Hierarchy", "command": "ca_type_hierarchy" },
-	{ "caption": "CppAssistant: Fix Full-width Punctuation", "command": "ca_fix_fullwidth_punctuation" },
-	{ "caption": "CppAssistant: Show Diagnostics", "command": "ca_show_diagnostics" },
-	{ "caption": "CppAssistant: Copy Diagnostic", "command": "ca_copy_diagnostic" },
-	{ "caption": "CppAssistant: Browse Templates", "command": "ca_browse_templates" },
-	{ "caption": "CppAssistant: Install Template Pack", "command": "ca_install_template_pack" },
-	{ "caption": "CppAssistant: Manage Templates", "command": "ca_manage_templates" },
-	{ "caption": "CppAssistant: Create User Snippet", "command": "ca_create_user_snippet" },
-	{ "caption": "CppAssistant: Manage User Snippets", "command": "ca_manage_user_snippets" },
-	{ "caption": "CppAssistant: Edit User Snippets", "command": "ca_edit_user_snippets" },
-	{ "caption": "CppAssistant: Import Snippets", "command": "ca_import_snippets" },
-	{ "caption": "CppAssistant: Validate Settings", "command": "ca_validate_settings" },
-	{ "caption": "CppAssistant: Environment Self-Check (Doctor)", "command": "ca_doctor" },
-	{ "caption": "CppAssistant: Diagnostic Language - Chinese", "command": "ca_set_display_language", "args": { "lang": "zh" } },
-	{ "caption": "CppAssistant: Diagnostic Language - English", "command": "ca_set_display_language", "args": { "lang": "en" } },
-	{ "caption": "CppAssistant: Diagnostic Language - Both", "command": "ca_set_display_language", "args": { "lang": "both" } },
-	{ "caption": "CppAssistant: Completion Mode - LSP-clangd Style", "command": "ca_set_completion_mode", "args": { "mode": "clangd" } },
-	{ "caption": "CppAssistant: Completion Mode - Strict Prefix", "command": "ca_set_completion_mode", "args": { "mode": "basic" } },
-	{ "caption": "CppAssistant: Language - English", "command": "ca_set_language", "args": { "lang": "en" } },
-	{ "caption": "CppAssistant: Language - 简体中文", "command": "ca_set_language", "args": { "lang": "zh" } },
-	{ "caption": "CppAssistant: Language - Bilingual", "command": "ca_set_language", "args": { "lang": "both" } },
-	{ "caption": "CppAssistant: Completion Engine - clangd", "command": "ca_set_completion_engine", "args": { "engine": "clangd" } },
-	{ "caption": "CppAssistant: Completion Engine - Auto", "command": "ca_set_completion_engine", "args": { "engine": "auto" } },
-	{ "caption": "CppAssistant: Completion Engine - Built-in only (pure Python)", "command": "ca_set_completion_engine", "args": { "engine": "builtin" } },
-	{ "caption": "CppAssistant: Completion Engine Status", "command": "ca_show_engine_status" },
-	{ "caption": "CppAssistant: Toggle Inline Error Phantoms", "command": "ca_toggle_phantoms" },
-	{ "caption": "CppAssistant: Toggle Menu Language", "command": "ca_toggle_menu_language" },
-	{ "caption": "CppAssistant: Diagnostic Engine - clangd", "command": "ca_set_lint_engine", "args": { "engine": "clangd" } },
-	{ "caption": "CppAssistant: Diagnostic Engine - Compiler", "command": "ca_set_lint_engine", "args": { "engine": "compiler" } },
-	{ "caption": "CppAssistant: Diagnostic Engine - libclang (PCH)", "command": "ca_set_lint_engine", "args": { "engine": "libclang" } },
-	{ "caption": "Preferences: CppAssistant Settings", "command": "edit_settings",
-	  "args": {
-		"base_file": "${packages}/CppAssistant/CppAssistant.sublime-settings",
-		"default": "{\n\t$0\n}\n"
-	  }
-	},
-	{ "caption": "Preferences: CppAssistant Key Bindings", "command": "edit_settings",
-	  "args": {
-		"base_file": "${packages}/CppAssistant/Example.sublime-keymap",
-		"user_file": "${packages}/User/Default (${platform}).sublime-keymap",
-		"default": "[\n\t$0\n]\n"
-	  }
-	}
+  {
+    "caption": "CppAssistant: Format Document (jiangly style)",
+    "command": "ca_format_document"
+  },
+  {
+    "caption": "CppAssistant: Format Selection",
+    "command": "ca_format_selection"
+  },
+  {
+    "caption": "CppAssistant: Go to Definition",
+    "command": "ca_goto_definition"
+  },
+  {
+    "caption": "CppAssistant: Code Actions",
+    "command": "ca_code_actions"
+  },
+  {
+    "caption": "CppAssistant: Rename Symbol",
+    "command": "ca_rename"
+  },
+  {
+    "caption": "CppAssistant: Find References",
+    "command": "ca_find_references"
+  },
+  {
+    "caption": "CppAssistant: Call Hierarchy",
+    "command": "ca_call_hierarchy"
+  },
+  {
+    "caption": "CppAssistant: Type Hierarchy",
+    "command": "ca_type_hierarchy"
+  },
+  {
+    "caption": "CppAssistant: Fix Full-width Punctuation",
+    "command": "ca_fix_fullwidth_punctuation"
+  },
+  {
+    "caption": "CppAssistant: Show Diagnostics",
+    "command": "ca_show_diagnostics"
+  },
+  {
+    "caption": "CppAssistant: Copy Diagnostic",
+    "command": "ca_copy_diagnostic"
+  },
+  {
+    "caption": "CppAssistant: Browse Templates",
+    "command": "ca_browse_templates"
+  },
+  {
+    "caption": "CppAssistant: Install Template Pack",
+    "command": "ca_install_template_pack"
+  },
+  {
+    "caption": "CppAssistant: Manage Templates",
+    "command": "ca_manage_templates"
+  },
+  {
+    "caption": "CppAssistant: Create User Snippet",
+    "command": "ca_create_user_snippet"
+  },
+  {
+    "caption": "CppAssistant: Manage User Snippets",
+    "command": "ca_manage_user_snippets"
+  },
+  {
+    "caption": "CppAssistant: Edit User Snippets",
+    "command": "ca_edit_user_snippets"
+  },
+  {
+    "caption": "CppAssistant: Import Snippets",
+    "command": "ca_import_snippets"
+  },
+  {
+    "caption": "CppAssistant: Validate Settings",
+    "command": "ca_validate_settings"
+  },
+  {
+    "caption": "CppAssistant: Environment Self-Check (Doctor)",
+    "command": "ca_doctor"
+  },
+  {
+    "caption": "CppAssistant: Completion Mode - LSP-clangd Style",
+    "command": "ca_set_completion_mode",
+    "args": {
+      "mode": "clangd"
+    }
+  },
+  {
+    "caption": "CppAssistant: Completion Mode - Strict Prefix",
+    "command": "ca_set_completion_mode",
+    "args": {
+      "mode": "basic"
+    }
+  },
+  {
+    "caption": "CppAssistant: Language - English",
+    "command": "ca_set_language",
+    "args": {
+      "lang": "en"
+    }
+  },
+  {
+    "caption": "CppAssistant: Language - 简体中文",
+    "command": "ca_set_language",
+    "args": {
+      "lang": "zh"
+    }
+  },
+  {
+    "caption": "CppAssistant: Language - Bilingual",
+    "command": "ca_set_language",
+    "args": {
+      "lang": "both"
+    }
+  },
+  {
+    "caption": "CppAssistant: Completion Engine - clangd",
+    "command": "ca_set_completion_engine",
+    "args": {
+      "engine": "clangd"
+    }
+  },
+  {
+    "caption": "CppAssistant: Completion Engine - Auto",
+    "command": "ca_set_completion_engine",
+    "args": {
+      "engine": "auto"
+    }
+  },
+  {
+    "caption": "CppAssistant: Completion Engine - Built-in only (pure Python)",
+    "command": "ca_set_completion_engine",
+    "args": {
+      "engine": "builtin"
+    }
+  },
+  {
+    "caption": "CppAssistant: Completion Engine Status",
+    "command": "ca_show_engine_status"
+  },
+  {
+    "caption": "CppAssistant: Toggle Inline Error Phantoms",
+    "command": "ca_toggle_phantoms"
+  },
+  {
+    "caption": "CppAssistant: Toggle Menu Language",
+    "command": "ca_toggle_menu_language"
+  },
+  {
+    "caption": "CppAssistant: Diagnostic Engine - clangd",
+    "command": "ca_set_lint_engine",
+    "args": {
+      "engine": "clangd"
+    }
+  },
+  {
+    "caption": "CppAssistant: Diagnostic Engine - Compiler",
+    "command": "ca_set_lint_engine",
+    "args": {
+      "engine": "compiler"
+    }
+  },
+  {
+    "caption": "CppAssistant: Diagnostic Engine - libclang (PCH)",
+    "command": "ca_set_lint_engine",
+    "args": {
+      "engine": "libclang"
+    }
+  },
+  {
+    "caption": "Preferences: CppAssistant Settings",
+    "command": "edit_settings",
+    "args": {
+      "base_file": "${packages}/CppAssistant/CppAssistant.sublime-settings",
+      "default": "{\n\t$0\n}\n"
+    }
+  },
+  {
+    "caption": "Preferences: CppAssistant Key Bindings",
+    "command": "edit_settings",
+    "args": {
+      "base_file": "${packages}/CppAssistant/Example.sublime-keymap",
+      "user_file": "${packages}/User/Default (${platform}).sublime-keymap",
+      "default": "[\n\t$0\n]\n"
+    }
+  }
 ]

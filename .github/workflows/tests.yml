@@ -70,6 +70,11 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
+      # tools/review.py is the single maintenance entry point (syntax gate +
+      # full unittest run).  Running it here keeps CI and the local gate in
+      # sync: a green CI used to mean "unittest passed", not "the gate passed".
+      - name: Run maintenance gate
+        run: python tools/review.py
 
   libclang-test:
     name: libclang Tests
@@ -132,8 +137,18 @@ jobs:
             -x "*.git*" -x "*/__pycache__/*" -x "*.pyc" \
             -x "tests/*" -x ".github/*" -x ".mypy_cache/*" \
             -x ".pytest_cache/*" -x "*.egg-info/*" \
-            -x ".gitignore" -x ".gitattributes"
+            -x ".gitignore" -x ".gitattributes" \
+            -x ".zcode" -x ".zcode/*" -x "*.bak-*" -x ".python-version"
           rm __init__.py
+      # Do not assume the exclusion patterns worked: fail the release build if
+      # agent scratch dirs, backup files or the local Python pin ever leak in.
+      - name: Verify package contents
+        run: |
+          if unzip -l CppAssistant.sublime-package \
+              | grep -E '(\.zcode/|\.bak-|\.python-version)'; then
+            echo "::error::package contains forbidden entries (.zcode/, *.bak-*, .python-version)"
+            exit 1
+          fi
       - name: Upload package artifact
         uses: actions/upload-artifact@v7
         with:

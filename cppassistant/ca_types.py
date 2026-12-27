@@ -349,3 +349,76 @@ def is_type_like(type_text, aliases=None, macros=None, using_std=False,
     resolved = resolve_type(type_text, aliases, macros, using_std, known)
     base = type_base_name(resolved)
     return base in known or base in FUNDAMENTAL_TYPES
+
+
+class Diagnostic(object):
+    """A single diagnostic, dict-compatible for legacy callers.
+
+    ``__slots__`` mirrors the same-file ``Macro`` precedent; ``__getitem__``,
+    ``get``, ``__contains__`` and ``items`` keep dictionary-style readers
+    (``d["line"]``, ``d.get("sev_en")``) working without rewriting call sites.
+    ``sev`` is the numeric LSP severity (1 = error, 2 = warning);
+    ``sev_en`` is the rendered severity text.
+    """
+
+    __slots__ = ("file", "line", "col", "sev", "sev_en", "code", "msg", "zh",
+                 "ctx", "ctx_zh", "notes", "tier")
+
+    _FIELD_NAMES = ("file", "line", "col", "sev", "sev_en", "code", "msg",
+                    "zh", "ctx", "ctx_zh", "notes", "tier")
+
+    def __init__(self, file="", line=0, col=0, sev=0, sev_en="error",
+                 code="", msg="", zh="", ctx="", ctx_zh="", notes=None,
+                 tier="basic"):
+        self.file = file
+        self.line = line
+        self.col = col
+        self.sev = sev
+        self.sev_en = sev_en
+        self.code = code
+        self.msg = msg
+        self.zh = zh
+        self.ctx = ctx
+        self.ctx_zh = ctx_zh
+        self.notes = list(notes) if notes else []
+        self.tier = tier
+
+    def __getitem__(self, key):
+        if key in self._FIELD_NAMES:
+            return getattr(self, key)
+        raise KeyError(key)
+
+    def __setitem__(self, key, value):
+        if key in self._FIELD_NAMES:
+            setattr(self, key, value)
+            return
+        raise KeyError(key)
+
+    def __contains__(self, key):
+        return key in self._FIELD_NAMES
+
+    def get(self, key, default=None):
+        if key in self._FIELD_NAMES:
+            return getattr(self, key)
+        return default
+
+    def keys(self):
+        return list(self._FIELD_NAMES)
+
+    def items(self):
+        return [(k, getattr(self, k)) for k in self._FIELD_NAMES]
+
+    def to_dict(self):
+        return dict((k, getattr(self, k)) for k in self._FIELD_NAMES)
+
+    def __eq__(self, other):
+        if isinstance(other, Diagnostic):
+            return self.to_dict() == other.to_dict()
+        if isinstance(other, dict):
+            return self.to_dict() == other
+        return NotImplemented
+
+    def __repr__(self):
+        return "Diagnostic(line=%r, col=%r, sev_en=%r, code=%r, tier=%r)" % (
+            self.line, self.col, self.sev_en, self.code, self.tier)
+

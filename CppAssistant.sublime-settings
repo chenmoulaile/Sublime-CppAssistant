@@ -78,15 +78,10 @@
     // Extra command-line arguments passed to clangd, e.g. ["--log=verbose"] / 传给 clangd 的额外参数，如 ["--log=verbose"]
     "clangd_args": [],
     // Maximum time (ms) to wait synchronously for clangd completion results. / 同步等待 clangd 补全结果的最长时间（毫秒）。
-    // On the hot path clangd usually returns in 5~30ms; on timeout the / 热路径通常 5~30ms 返回；超时则先显示内置数据库结果，
-    // built-in database results show first and clangd replaces them once / clangd 结果到达后替换（符合 LSP 行为）。
-    // they arrive (matching LSP behaviour). / 0（默认）不阻塞编辑器：首次弹窗显示内置结果，clangd 结果稍后替换。
-    // 0 (default) never blocks the editor: the first popup shows built-in / 调大（如 30）可在首次弹窗内等待 clangd，但会增加逐键延迟。
-    // database results and clangd results replace them a moment later. / 注意：等待发生在 UI 线程，值越大手感越差。
-    // Raise it (e.g. 30) to wait for clangd inside the first popup, at the
-    // cost of a small per-keystroke delay. Note that this wait happens on
-    // the UI thread, so the typing feel degrades as the value grows.
-    "clangd_completion_wait_ms": 0,
+    // On the hot path clangd usually returns in 5~30ms; on timeout the built-in results show first. / 热路径通常 5~30ms 返回；超时则先显示内置数据库结果。
+    // 40 (default) waits up to 40ms inside the first popup; 0 never blocks the editor. / 40（默认）在首次弹窗内最多等 40ms；0 = 从不阻塞编辑器。
+    // Note that this wait happens on the UI thread, so the typing feel degrades as the value grows. / 注意：等待发生在 UI 线程，值越大手感越差。
+    "clangd_completion_wait_ms": 40,
     // Extra clangd fallbackFlags: compile flags used when there is no / 额外 clangd fallbackFlags：无 compile_commands.json 时的编译标志，
     // compile_commands.json, appended after -std=, / 追加在 -std= 后，如 ["-I", "D:/libs/include"]
     // e.g. ["-I", "D:/libs/include"]
@@ -193,33 +188,23 @@
     // message is shown on demand (hover the error) or in the diagnostics panel.
     // 默认关闭：所有诊断始终画波浪线 + 行号栏图标，消息按需显示（悬停错误处）或进诊断面板。
     "show_phantoms": false,
-    // Diagnostic display language and completion detail language: / 诊断显示语言与补全详情语言：
-    //   "en"   English only (default) /   "en"   仅英文（默认）
-    //   "zh"   Chinese only /   "zh"   仅中文
-    //   "both" English with Chinese appended /   "both" 英文附加中文
-    // Takes effect immediately: existing diagnostics are re-rendered in the / 修改即时生效：现有诊断按新语言重渲染，无需重跑编译器或 clangd。
-    // new language without rerunning the compiler or clangd. One switch for
-    // menu + completion + diagnostics: CppAssistant > Language.
-    // 菜单 + 补全 + 诊断的统一入口：CppAssistant > Language。
-    "display_language": "en",
-    // Menu language: "en" (English) or "zh" (Chinese). Keep it in sync with / 菜单语言："en" 或 "zh"。与 display_language 保持一致；
-    // display_language; the Language menu sets both at once. Translates only / Language 菜单会一次设置两者。只翻译 CppAssistant 自己的菜单项，
-    // CppAssistant's own menu items; Sublime's built-in menus stay untouched. / Sublime 内置菜单保持原样。
-    "menu_language": "en",
-    // C++ standard (used both for the -std= flag in syntax checking and for / C++ 标准（同时用于语法检查的 -std= 标志和 clangd 的 fallbackFlags）。
-    // clangd's fallbackFlags). The CSP-S / NOIP contest series uses C++14, / CSP-S/NOIP 赛制用 C++14，默认 c++14；提升以获得 C++17/20/23
-    // so the default is c++14; raise it for C++17/20/23 feature completions / 特性补全和检查。
-    // and checks.
-    "cxx_standard": "c++14",
-    // Compiler executable path; when empty, g++ and clang++ are looked up / 编译器可执行文件路径；空则在 PATH 自动查找 g++ 和 clang++。
-    // automatically on PATH.
-    "compiler_path": "",
     // Extra arguments passed to the compiler, e.g. ["-I", "D:/libs/include"] / 传给编译器的额外参数，如 ["-I", "D:/libs/include"]
     "compiler_extra_args": [],
     // Extra header search directories. Used by clangd's compile database, / 额外头文件搜索目录。供 clangd 编译数据库、PCH 构建、F12 跨文件跳转使用。
     // PCH builds, and F12 cross-file go-to-definition.
     "include_paths": [],
 
+    // ==================== Display & Language ==================== / 显示与语言
+    // Diagnostic display language and completion detail language: "en", "zh" or "both". / 诊断显示语言与补全详情语言："en"、"zh" 或 "both"。
+    "display_language": "en",
+    // Menu language: "en" (English) or "zh" (Chinese); keep it in sync with display_language. / 菜单语言："en"（英文）或 "zh"（中文）；与 display_language 保持一致。
+    "menu_language": "en",
+    // C++ standard used for the -std= flag and clangd fallbackFlags (default c++14). / C++ 标准，用于 -std= 标志与 clangd fallbackFlags（默认 c++14）。
+    "cxx_standard": "c++14",
+    // Compiler executable path; empty = look up g++ and clang++ on PATH. / 编译器可执行文件路径；空则在 PATH 查找 g++ 和 clang++。
+    "compiler_path": "",
+    // Gutter icon for diagnostics: "auto", a built-in icon name, a PNG path, or "" to disable. / 诊断行号栏图标："auto"、内置图标名、PNG 路径；空串表示关闭。
+    "diagnostics_gutter_marker": "auto",
     // ==================== Diagnostics Filtering ==================== / 诊断过滤
     // Suppress unused variable warnings by default (CSP-S/NOIP style). / 默认抑制未使用变量警告（CSP-S/NOIP 风格）
     // Adds -Wno-unused-variable -Wno-unused-but-set-variable to compiler_extra_args.

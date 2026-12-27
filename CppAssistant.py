@@ -44,14 +44,18 @@ from .cppassistant import ca_fast  # noqa: E402
 from .cppassistant import ca_fixes  # noqa: E402
 from .cppassistant import ca_menu_language  # noqa: E402
 from .cppassistant import ca_semantic  # noqa: E402
+from .cppassistant import ca_settings_schema  # noqa: E402
+from .cppassistant import ca_state  # noqa: E402
 from .cppassistant import ca_template_packs  # noqa: E402
+from .cppassistant import ca_types  # noqa: E402
+from .cppassistant import ca_ui  # noqa: E402
 from .cppassistant import ca_user_snippets  # noqa: E402
 from .cppassistant.ca_stdlib_data import (  # noqa: E402
     SNIPPETS, en_detail, PBDS_HEADERS)
 
 # 插件版本（单一事实来源）。doctor 用它报告"当前实际加载的代码版本"，
 # 与 messages.json 的最高版本键、CHANGELOG 保持一致；发版时同步 bump。
-PLUGIN_VERSION = "2.4.0"
+PLUGIN_VERSION = "2.5.0"
 
 
 def _hidden_window_startupinfo():
@@ -61,52 +65,59 @@ def _hidden_window_startupinfo():
             si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
             si.wShowWindow = subprocess.SW_HIDE
             return si
-        except Exception:
-            pass
+        except Exception as e:
+            _log_error('_hidden_window_startupinfo', e)
     return None
 
 _SETTINGS = "CppAssistant.sublime-settings"
 _settings_obj = None
-# 按“用户配置的编译器路径”作缓存键：改设置即刻换编译器，
-# 无需监听设置变更事件。
-_compiler_cache = {"configured": None, "path": None, "done": False,
-                   "checked": 0.0}
-
-# libclang 语义引擎状态。只在后台线程加载，UI 线程仅复用已就绪的实例，
-# 避免首次 ctypes 加载/版本探测造成输入卡顿。
-_semantic_state = {"ready": False, "sig": None, "error": "",
-                   "checked": 0.0, "engine": None}
-
-# libclang 补全结果缓存：clang_codeCompleteAt 可能耗时数百毫秒，绝不能在
-# UI 线程执行。第一次弹窗先用内置结果，语义结果到达后再刷新弹窗
-# （与 clangd 的异步补全同一模式）。键 = (buffer_id, change_count, offset)。
-_libclang_completion_cache = {}
+# WP5: 所有模块级可变容器收敛到 cppassistant.ca_state.STATE，这里保留同名
+# 别名指向 STATE 的字段（同一对象），既有引用与测试无需改写。
+_compiler_cache = ca_state.STATE.compiler_cache
+_semantic_state = ca_state.STATE.semantic_state
+_libclang_completion_cache = ca_state.STATE.libclang_completion_cache
 _libclang_completion_inflight = set()
 _libclang_completion_lock = threading.Lock()
 
 CPP_SCOPE = "source.c++, source.c"
 
+# WP5：插件卸载标志。所有 set_timeout 回调入口先检查它，卸载后不再触碰
+# Sublime API（否则会在已卸载模块上抛异常）。plugin_loaded 重新加载时重置。
+_unloading = threading.Event()
+
 # clangd 需要完整文档才能保证 LSP 位置正确。超过这个大小就退回内置
 # 数据库，避免每次按键把几 MB 文本全量同步给 clangd。
 _CLANGD_MAX_CHARS = 1000000
 
-# 视图相关运行时状态 -------------------------------------------------------
-_lint_timers = {}      # view_id -> threading.Timer（编译器检查防抖）
-_basic_timers = {}     # view_id -> threading.Timer（即时基础检查微防抖）
-_clangd_sync_timers = {}  # view_id -> threading.Timer（clangd 诊断的 didChange 防抖）
-_phantom_sets = {}     # view_id -> PhantomSet
-_diag_store = {}       # view_id -> [str]
-_diag_items = {}       # view_id -> [diagnostic dict]（复制命令使用，保留结构化字段）
-_lint_gen = {}         # view_id -> 代号（丢弃过期编译器结果）
-_basic_gen = {}        # view_id -> 代号（丢弃过期基础检查结果）
-_lint_procs = {}       # view_id -> 运行中的编译器进程（被取代时立刻终止）
-_lint_state = {}       # view_id -> {"compiler": [...], "basic": [...]}
-_LINT_CACHE = {}       # view_id -> (缓存键, 诊断)；文本与设置未变则零延迟复用
+# 视图相关运行时状态（WP5：指向 ca_state.STATE） ---------------------------
+_lint_timers = ca_state.STATE.lint_timers
+_basic_timers = ca_state.STATE.basic_timers
+_clangd_sync_timers = ca_state.STATE.clangd_sync_timers
+_phantom_sets = ca_state.STATE.phantom_sets
+_diag_store = ca_state.STATE.diag_store
+_diag_items = ca_state.STATE.diag_items
+_lint_gen = ca_state.STATE.lint_gen
+_basic_gen = ca_state.STATE.basic_gen
+_lint_procs = ca_state.STATE.lint_procs
+_lint_state = ca_state.STATE.lint_state
+_LINT_CACHE = ca_state.STATE.LINT_CACHE
+
+# WP4：clangd 诊断推送时间 / 渲染去抖 / region 指纹
+# view_id -> time.time()，clangd 最近一次 publishDiagnostics 到达的时刻
+_CLANGD_PUSH_AT = ca_state.STATE.CLANGD_PUSH_AT
+# uri -> threading.Timer（40ms 合并窗口）
+_CLANGD_DIAG_TIMERS = {}
+# view_id -> 最近一次成功应用到的 clangd 诊断版本（版本号去重）
+_CLANGD_DIAG_SEEN = {}
+# view_id -> {region_key: (scope, icon, flags, tuple(regions))}，跳过未变化 add_regions
+_RENDER_FP = ca_state.STATE.RENDER_FP
+# clangd 推送超过该秒数即视为 stale
+_CLANGD_STALE_AFTER = 30.0
 
 # 状态栏：视图 -> 最近一次补全来源（clangd / builtin / libclang），
 # 以及调用签名提示的防抖定时器。
-_last_completion_source = {}
-_status_timers = {}
+_last_completion_source = ca_state.STATE.last_completion_source
+_status_timers = ca_state.STATE.status_timers
 
 
 # ---------------------------------------------------------------------------
@@ -169,25 +180,23 @@ def _refresh_cpp_views(rerun_lint=False):
 
 
 def plugin_unloaded():
-    # 清理所有运行中的编译器进程和防抖定时器
-    for vid, proc in list(_lint_procs.items()):
-        try:
-            proc.kill()
-        except Exception:
-            pass
-    _lint_procs.clear()
+    """插件卸载：置标志 → 取消全部 timer → 杀全部进程 → 停 clangd → 清状态。"""
+    _unloading.set()
+    # 取消全部防抖 / TTL 定时器（含 clangd 诊断去抖与状态栏中间态定时器）
     for timers in (_lint_timers, _basic_timers, _sig_timers, _status_timers,
-                   _clangd_sync_timers):
+                   _clangd_sync_timers, _CLANGD_DIAG_TIMERS):
         for t in list(timers.values()):
             try:
                 t.cancel()
-            except Exception:
-                pass
+            except Exception as e:
+                _log_error("unload timer cancel", e)
         timers.clear()
-    _last_completion_source.clear()
-    _phantom_sets.clear()
-    _diag_store.clear()
-    _diag_items.clear()
+    # 杀掉全部运行中的编译器进程
+    for _vid, proc in list(_lint_procs.items()):
+        try:
+            proc.kill()
+        except Exception as e:
+            _log_error("unload kill proc", e)
     # 关闭 clangd 语言服务器
     _stop_clangd_client()
     # 移除菜单翻译覆盖包，避免禁用插件后菜单仍是中文
@@ -195,14 +204,23 @@ def plugin_unloaded():
         ca_menu_language.remove_overlay()
     except Exception as e:
         _log_error("menu overlay cleanup", e)
+    # 清空 ca_state.STATE 里的全部容器（别名指向同一对象，引用仍有效）
+    ca_state.STATE.clear()
 
 
 def _s(key, default=None):
+    """读取设置项。
+
+    未显式传入 ``default`` 时用 ``ca_settings_schema.default(key)``，
+    让默认值只有一个事实来源；显式传入的调用行为保持不变。
+    """
+    if default is None:
+        default = ca_settings_schema.default(key)
     return _settings().get(key, default)
 
 
 # 控制台日志限频：同一位置最多打印 3 次，避免每敲一键刷屏
-_log_counts = {}
+_log_counts = ca_state.STATE.log_counts
 
 
 def _log_error(where, exc):
@@ -222,7 +240,101 @@ def _is_cpp(view):
     return view.score_selector(0, CPP_SCOPE) > 0
 
 
-_STATUS_KEY = "cppassistant"
+_STATUS_KEY = ca_ui.STATUS_KEY
+
+# 历史状态栏 key（ca_diag / ca_fmt / ca_goto / ca_action / ca_rename /
+# ca_refs / ca_calls / ca_types）全部收敛到 ca_ui.STATUS_KEY；旧 key 只作为
+# 来源标签保留在调用点，不再参与写入，也不再写任何镜像 key。
+_STATUS_TRANSIENT = ca_state.STATE.STATUS_TRANSIENT
+
+
+def _set_status(view, key, text=None):
+    """统一状态栏写入：一律写 ca_ui.STATUS_KEY。
+
+    ``key`` 是历史来源标签（ca_fmt / ca_goto / ...），保留只为让调用点
+    可读；真正写入的 key 永远是 ca_ui.STATUS_KEY。
+    """
+    if text is None:
+        text = key
+    try:
+        view.set_status(ca_ui.STATUS_KEY, text)
+    except Exception as e:
+        _log_error("status write", e)
+
+
+def _erase_status(view):
+    """统一状态栏擦除。"""
+    try:
+        view.erase_status(ca_ui.STATUS_KEY)
+    except Exception as e:
+        _log_error("status erase", e)
+
+
+def _status_transient(view, text):
+    """中间态（formatting... / renaming... 等）：写状态栏并在 TTL 后自动擦除。
+
+    用 per-view 代数防止后到的中间态被先到定时器误擦。
+    """
+    _set_status(view, text)
+    try:
+        vid = view.id()
+    except Exception:
+        return
+    gen = _STATUS_TRANSIENT.get(vid, 0) + 1
+    _STATUS_TRANSIENT[vid] = gen
+
+    def _expire():
+        try:
+            if _STATUS_TRANSIENT.get(vid) != gen:
+                return
+            _STATUS_TRANSIENT.pop(vid, None)
+            if view.is_valid():
+                _erase_status(view)
+        except Exception as e:
+            _log_error("status ttl", e)
+
+    try:
+        sublime.set_timeout(_expire, ca_ui.STATUS_TTL_MS)
+    except Exception as e:
+        _log_error("status ttl schedule", e)
+
+
+def _if_valid(view, fn):
+    """统一包装：view 仍有效且插件未卸载时才调用 fn()。
+
+    可读 ``view.is_valid()`` 的假对象（测试）若没有该方法按有效处理。
+    """
+    if _unloading.is_set():
+        return None
+    try:
+        if view is None or not view.is_valid():
+            return None
+    except Exception:
+        return None
+    return fn()
+
+
+def _post(fn, delay_ms=0):
+    """set_timeout 的统一入口：插件卸载后直接丢弃回调。"""
+    if _unloading.is_set():
+        return None
+    def guarded():
+        if _unloading.is_set():
+            return None
+        return fn()
+    return sublime.set_timeout(guarded, delay_ms)
+
+
+def _notify(text):
+    """统一 sublime.status_message：固定 [CppAssistant] 前缀。"""
+    if text is None:
+        text = u""
+    if not isinstance(text, type(u"")):
+        text = u"%s" % (text,)
+    if text.startswith(u"[CppAssistant] "):
+        sublime.status_message(text)
+        return
+    sublime.status_message(u"[CppAssistant] " + text)
 
 
 def _update_status_hint(view):
@@ -236,15 +348,19 @@ def _update_status_hint(view):
         if not view.is_valid():
             return
         if not _s("show_status_hint", True) or not _is_cpp(view):
-            view.erase_status(_STATUS_KEY)
+            _erase_status(view)
             return
         parts = []
-        source = _last_completion_source.get(view.id())
+        source = _last_completion_source.get(view.buffer_id())
         if source:
             parts.append(u"[%s]" % source)
         info = None
         size = view.size()
-        if size <= 400000:
+        # 只在缓冲区 ≤ 200KB 时分析（与按键补全窗口一致）。call_info 的
+        # 签名要靠全文件符号表解析（_lookup），截成"光标前 200 行"会让
+        # 窗口外声明的函数拿不到签名，因此这里不做局部窗口截断，只把
+        # 全文读取窗口从 400KB 收敛到 200KB，并与补全共用同一份 Analysis。
+        if size <= 200000:
             sel = view.sel()
             if sel:
                 text = view.substr(sublime.Region(0, size))
@@ -264,9 +380,9 @@ def _update_status_hint(view):
                                    info.param))
         text = u" · ".join([p for p in parts if p])
         if text:
-            view.set_status(_STATUS_KEY, text)
+            _set_status(view, _STATUS_KEY, text)
         else:
-            view.erase_status(_STATUS_KEY)
+            _erase_status(view)
     except Exception as e:
         _log_error("status hint", e)
 
@@ -447,33 +563,8 @@ def _make_item(d):
 # clangd 补全引擎（移植 LSP-clangd：直接驱动真实 clangd 语言服务器）
 # ---------------------------------------------------------------------------
 
-_clangd_state = {
-    "client": None,
-    "root": None,
-    "sig": None,           # 相关设置签名（变化时重启 clangd）
-    "last_fail": 0.0,
-    "no_server": False,    # 已确认机器上没有 clangd，用内置数据库兜底
-    "no_server_since": 0.0,  # 上次探测不到 clangd 的时间（定期重试）
-    "async_cache": {},     # (buffer_id, change_count, offset, std, clangd_style) -> [dict]
-    "refreshed": None,     # 最近一次弹窗刷新键（防刷新循环）
-    # buffer_id -> {"cc": 编辑代号, "items": [(trigger, 展开后插入文本, [头文件])]}
-    # 记录最近一次补全候选附带的 #include 插入指令，供补全被接受后应用
-    "pending_includes": {},
-    # buffer_id -> {"cc": 编辑代号, "items": [(trigger, 展开后插入文本)]}
-    # 记录最近一次补全候选中以 ')' 结尾的插入文本，供接受后检测并删除
-    # 多余括号（在已有 () 内/前接受带括号补全会留下 ()() 或 ...)）。
-    "pending_paren_fix": {},
-    # (file, change_count, point, word) -> hover 文本；避免同一符号
-    # 反复走一次 clangd 往返。
-    "hover_cache": {},
-    # 正在进行中的 hover / signature 请求键集合，防止鼠标抖动或
-    # on_modified 重入时重复发请求。用 set 而非单槽：多视图并发时，
-    # 一个请求返回空结果不会清掉另一个视图的在途标记（XC-new-2）。
-    "hover_inflight": set(),
-    "sig_inflight": set(),
-    # 补全来源统计（诊断用）：clangd 结果次数 / 内置兜底次数 / libclang
-    "stats": {"clangd": 0, "builtin": 0, "libclang": 0},
-}
+# WP5: 指向 ca_state.STATE.clangd_state（唯一字典）。
+_clangd_state = ca_state.STATE.clangd_state
 _clangd_state_lock = threading.RLock()
 
 # 内置数据库条目按版本分档：C++14 及以下排前面，C++17/20/23 排后面
@@ -505,8 +596,8 @@ def _completion_engine():
         if settings.has("enable_clangd_engine"):
             return "clangd" if settings.get("enable_clangd_engine") \
                 else "builtin"
-    except Exception:
-        pass
+    except Exception as e:
+        _log_error('_completion_engine', e)
     return "builtin"
 
 
@@ -528,8 +619,11 @@ def _libclang_allowed():
     return True
 
 
-def _clangd_settings_sig():
-    return "%s|%s|%s|%s|%s|%s|%s|%s|%s|%s" % (
+def _clangd_settings_sig(view=None):
+    # root 也进入签名：多项目共用单客户端时，不同项目根必须重建，
+    # 不能沿用首个视图的 rootUri。
+    root = _clangd_root_for(view) if view is not None else None
+    return "%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s" % (
         _completion_engine(),
         _s("cxx_standard", "c++14"),
         _s("clangd_binary", "") or "",
@@ -539,7 +633,23 @@ def _clangd_settings_sig():
         repr(_s("compiler_extra_args", []) or []),
         repr(_s("include_paths", []) or []),
         _s("clangd_working_dir", "") or "",
-        repr(_diag_filter_flags()))
+        repr(_diag_filter_flags()),
+        root or "")
+
+
+# clangd 自动重启退避：1s / 2s / 4s / 8s ... 上限 60s。
+_CLANGD_RESTART_MIN_DELAY = 1.0
+_CLANGD_RESTART_MAX_DELAY = 60.0
+
+
+def _clangd_restart_delay(attempt):
+    """第 attempt 次重启的等待秒数（指数退避，上限 60s）。"""
+    try:
+        n = max(0, int(attempt))
+    except Exception:
+        n = 0
+    delay = _CLANGD_RESTART_MIN_DELAY * (2 ** min(n, 6))
+    return min(delay, _CLANGD_RESTART_MAX_DELAY)
 
 
 def _clangd_root_for(view):
@@ -576,7 +686,7 @@ def _clangd_cdb_dir():
 
 
 _CDB_PATH = None
-_CDB_CACHE = {"mtime": None, "db": {}}  # mtime -> 条目字典（避免每键读盘）
+_CDB_CACHE = ca_state.STATE.CDB_CACHE  # mtime -> 条目字典（避免每键读盘）
 _CDB_LOCK = threading.Lock()
 _CDB_PRUNE = {"t": 0.0}
 
@@ -640,8 +750,8 @@ def _cdb_update(fname, std, force=False):
                 try:
                     if not os.path.isfile(k):
                         db.pop(k, None)
-                except Exception:
-                    pass
+                except Exception as e:
+                    _log_error('_cdb_update', e)
         try:
             arr = [db[k] for k in sorted(db.keys())]
             payload = sublime.encode_value(arr, False)
@@ -655,6 +765,17 @@ def _cdb_update(fname, std, force=False):
             _CDB_CACHE["mtime"] = os.path.getmtime(path)
         except Exception as e:
             _log_error("clangd compile_commands write", e)
+
+
+def _cdb_update_async(fname, std):
+    """后台线程里维护 compile_commands.json（读盘 + 全量重写）。
+
+    按键补全路径绝不能同步做磁盘 IO；调用方只负责起线程，失败只记日志。
+    """
+    try:
+        _cdb_update(fname, std)
+    except Exception as e:
+        _log_error("clangd compile_commands async", e)
 
 
 def _compiler_include_dirs(cached_only=False):
@@ -711,7 +832,7 @@ def _compiler_include_dirs(cached_only=False):
     return list(dirs)
 
 
-_include_dirs_cache = {"key": None, "dirs": [], "done": False}
+_include_dirs_cache = ca_state.STATE.include_dirs_cache
 
 
 def _warm_include_dirs_async():
@@ -720,23 +841,91 @@ def _warm_include_dirs_async():
     th.start()
 
 
-def _stop_clangd_client():
+def _stop_clangd_client(reason="stop"):
     c = _clangd_state["client"]
+    _clangd_state["manual_stop"] = True
     if c is not None:
+        # stderr 尾部是 clangd 崩溃/退出原因的唯一线索，先记日志再丢客户端。
+        try:
+            tail = c.stderr_tail(20)
+        except Exception:
+            tail = None
+        if tail:
+            print("[CppAssistant] clangd stopped (%s); stderr tail:\n%s" % (
+                reason, "\n".join(u"    %s" % line for line in tail)))
         try:
             c.shutdown()
-        except Exception:
-            pass
+        except Exception as e:
+            _log_error('_stop_clangd_client', e)
     _clangd_state["client"] = None
     _clangd_state["sig"] = None
+    _clangd_state["root"] = None
     _clangd_state["ready_announced"] = False
     _clangd_state["refreshed"] = None
     _clangd_state["hover_inflight"] = set()
     _clangd_state["sig_inflight"] = set()
+    _clangd_state["restart_pending"] = False
     # 缓存的补全/悬停结果属于即将退役的服务端，必须一起丢弃
     with _clangd_state_lock:
         _clangd_state["async_cache"].clear()
         _clangd_state["hover_cache"].clear()
+
+
+def _on_clangd_exit(client):
+    """clangd 读线程在进程退出时调用（可能是崩溃或被杀）。
+
+    1. 记录 stderr 尾部到控制台；
+    2. 若是同一活动客户端且不是宿主主动 shutdown，则按指数退避
+       在 UI 线程重启并重放 didOpen。
+    """
+    try:
+        tail = client.stderr_tail(20) if client is not None else []
+    except Exception:
+        tail = []
+    if tail:
+        print("[CppAssistant] clangd exited; stderr tail:\n%s" %
+              "\n".join(u"    %s" % line for line in tail))
+    st = _clangd_state
+    if client is not None and st.get("client") is not client:
+        return
+    if st.get("manual_stop") or not _clangd_enabled():
+        return
+    if st.get("restart_pending"):
+        return
+    attempt = int(st.get("restart_count") or 0)
+    delay = _clangd_restart_delay(attempt)
+    st["restart_pending"] = True
+    st["restart_count"] = attempt + 1
+
+    def _restart():
+        st["restart_pending"] = False
+        st["manual_stop"] = False
+        if st.get("client") is not None and st["client"].is_alive():
+            return
+        st["client"] = None
+        st["sig"] = None
+        view = None
+        try:
+            view = sublime.active_window().active_view() if \
+                sublime.active_window() is not None else None
+        except Exception:
+            view = None
+        if view is None:
+            return
+        c = _get_clangd_client(view, create=True)
+        if c is None:
+            return
+        st["restart_count"] = 0
+        for path, text in list((st.get("open_docs") or {}).items()):
+            try:
+                c.sync_document(path, text)
+            except Exception as e:
+                _log_error("clangd replay didOpen", e)
+
+    try:
+        sublime.set_timeout(_restart, int(delay * 1000))
+    except Exception:
+        st["restart_pending"] = False
 
 
 def _view_for_uri(uri):
@@ -766,17 +955,46 @@ def _view_for_uri(uri):
     return None
 
 
-def _apply_clangd_diagnostics(uri):
+def _apply_clangd_diagnostics(uri, version=None):
     """把 clangd 诊断交给 UI 线程渲染（lint_engine=clangd 模式）。
 
     这个函数由 clangd 读线程调用。sublime.windows()/view 不是线程安全
     的，不能在这里查视图；全部工作切回 UI 线程再做。
+    WP4：40ms 合并窗口（同一 uri 的连续 publish 只渲染一次）+ 版本号去重。
     """
     try:
         if str(_s("lint_engine", "compiler")) != "clangd":
             return
-        sublime.set_timeout(
-            lambda: _apply_clangd_diagnostics_ui(uri), 0)
+        if version is not None:
+            try:
+                if version in _CLANGD_DIAG_SEEN.get(uri, ()):
+                    return
+            except Exception as e:
+                _log_error('_apply_clangd_diagnostics', e)
+        key = uri
+        timer = _CLANGD_DIAG_TIMERS.pop(key, None)
+        if timer is not None:
+            try:
+                timer.cancel()
+            except Exception as e:
+                _log_error('_apply_clangd_diagnostics', e)
+
+        def _fire(uri=uri, version=version):
+            _CLANGD_DIAG_TIMERS.pop(uri, None)
+            if version is not None:
+                seen = _CLANGD_DIAG_SEEN.setdefault(uri, [])
+                if version in seen:
+                    return
+                seen.append(version)
+                if len(seen) > 8:
+                    del seen[:-8]
+            sublime.set_timeout(
+                lambda: _apply_clangd_diagnostics_ui(uri), 0)
+
+        t = threading.Timer(0.04, _fire)
+        t.daemon = True
+        t.start()
+        _CLANGD_DIAG_TIMERS[key] = t
     except Exception as e:
         _log_error("clangd diagnostics schedule", e)
 
@@ -823,18 +1041,18 @@ def _apply_clangd_diagnostics_ui(uri):
                     ctx_en, ctx_zh = ca_engine.translate_message(ctx)
                 except Exception:
                     ctx_en, ctx_zh = ctx, ctx
-            entries.append({
-                "line": ln + 1, "col": cl + 1,
-                "sev_en": sev_en,
-                "msg": en, "zh": zh,
-                "ctx": ctx_en, "ctx_zh": ctx_zh, "notes": [], "tier": "compiler",
-                "code": code,
-            })
+            entries.append(ca_types.Diagnostic(
+                line=ln + 1, col=cl + 1,
+                sev=1 if sev == 1 else 2,
+                sev_en=sev_en,
+                msg=en, zh=zh,
+                ctx=ctx_en, ctx_zh=ctx_zh, tier="compiler",
+                code=code))
         st = _lint_state.setdefault(view.id(), {})
-        st["compiler"] = entries
-        st["compiler_src_hash"] = None  # clangd 诊断无 src hash
+        # WP4：clangd 诊断写独立槽，不再覆盖编译器结果（消除互相覆盖闪跳）。
+        st["clangd"] = entries
         st["compiler_stale"] = False
-        st["compiler_status"] = "ok"
+        _CLANGD_PUSH_AT[view.id()] = time.time()
         render_diagnostics(view.id())
     except Exception as e:
         _log_error("clangd diagnostics parse", e)
@@ -853,24 +1071,24 @@ def _on_clangd_notify(method, params):
             st["ready_announced"] = True
             try:
                 sublime.set_timeout(
-                    lambda: sublime.status_message(
+                    lambda: _notify(
                         u"[CppAssistant] clangd engine ready "
                         u"(semantic completion active)"),
                     0)
-            except Exception:
-                pass
+            except Exception as e:
+                _log_error('_on_clangd_notify', e)
         # LSP 规范里 uri 在顶层（PublishDiagnosticsParams）；兼容旧的
         # textDocument.uri 形态，与 parse_publish_diagnostics 的做法一致。
         uri = ((params or {}).get("uri")
                or ((params or {}).get("textDocument") or {}).get("uri")) or ""
         if uri:
             try:
-                _apply_clangd_diagnostics(uri)
+                _apply_clangd_diagnostics(uri, (params or {}).get("version"))
             except Exception as e:
                 _log_error("clangd notify callback", e)
 
 
-def _get_clangd_client(view):
+def _get_clangd_client(view, create=True):
     """懒启动 clangd（首次打开 C++ 视图后触发）。
 
     - 相关设置变化时立即重启客户端（之前只更新 sig，旧进程继续跑，
@@ -878,14 +1096,23 @@ def _get_clangd_client(view):
     - 没找到 clangd 时每 30 秒重试一次，用户中途安装 clangd 不必重启
       Sublime。
     - 启动失败 5 秒冷却，避免每次补全都重复拉起失败进程。
+    - ``create=False``（按键补全路径）：只返回已存活客户端，绝不在 UI
+      线程上探测 PATH 或启动进程；客户端由 on_activated_async /
+      _warm_clangd_document 的后台线程创建。
     """
     st = _clangd_state
     if not _clangd_enabled():
         return None
-    sig = _clangd_settings_sig()
+    if not create:
+        c = st["client"]
+        if c is not None and c.is_alive():
+            return c
+        return None
+    root = _clangd_root_for(view)
+    sig = _clangd_settings_sig(view)
     if st["sig"] != sig:
         if st["client"] is not None:
-            _stop_clangd_client()
+            _stop_clangd_client("settings/root changed")
         st["sig"] = sig
         st["no_server"] = False
         st["no_server_since"] = 0.0
@@ -905,7 +1132,7 @@ def _get_clangd_client(view):
         st["no_server"] = True
         st["no_server_since"] = now
         if _completion_engine() == "clangd":
-            sublime.status_message(
+            _notify(
                 u"[CppAssistant] clangd not found (not in PATH), "
                 u"completion uses the builtin database. "
                 u"Set clangd_binary to point at the executable.")
@@ -914,7 +1141,6 @@ def _get_clangd_client(view):
             print("[CppAssistant] clangd not found; completion stays on "
                   "the builtin engine.")
         return None
-    root = _clangd_root_for(view)
     std = _s("cxx_standard", "c++14")
     fallback = ["-std=" + std]
     for f in (_s("clangd_extra_fallback_flags", []) or []):
@@ -950,12 +1176,14 @@ def _get_clangd_client(view):
         c = ca_clangd.ClangdClient(binary, args, root,
                                    fallback_flags=fallback,
                                    on_notify=_on_clangd_notify,
-                                   on_apply_edit=_on_clangd_apply_edit)
+                                   on_apply_edit=_on_clangd_apply_edit,
+                                   on_exit=_on_clangd_exit)
         c.start()
     except Exception as e:
         st["last_fail"] = now
         _log_error("clangd start", e)
         return None
+    st["manual_stop"] = False
     st["client"] = c
     st["root"] = root
     return c
@@ -983,6 +1211,8 @@ def _warm_clangd_document(view):
         if size > _CLANGD_MAX_CHARS:
             return False
         text = view.substr(sublime.Region(0, size))
+        # 记录最近全文，clangd 重启后用它重放 didOpen（reopen 同一文件）。
+        _clangd_state.setdefault("open_docs", {})[fname] = text
         return client.sync_document(fname, text)
     except Exception as e:
         _log_error("clangd document warm-up", e)
@@ -1298,6 +1528,8 @@ class CaInsertPendingIncludesCommand(sublime_plugin.TextCommand):
         view = self.view
         if not includes:
             return
+        if not view.is_valid():
+            return
         text = view.substr(sublime.Region(0, view.size()))
         has_bits = "bits/stdc++.h" in text
         pbds_ok = bool(_s("cpp_auto_insert_pbds_includes", True))
@@ -1330,7 +1562,7 @@ class CaInsertPendingIncludesCommand(sublime_plugin.TextCommand):
             pt = 0
             block = "\n".join("#include <%s>" % h for h in missing) + "\n"
         view.insert(edit, pt, block)
-        sublime.status_message("[CppAssistant] added %s"
+        _notify("[CppAssistant] added %s"
                                % ", ".join("#include <%s>" % h
                                            for h in missing))
         # 头文件变了：让 clangd 立刻重新同步文档，随后的补全不用重新输入
@@ -1387,10 +1619,10 @@ def _maybe_refresh_popup(view, key):
             return
         st["refreshed"] = key
         view.run_command("hide_auto_complete")
-        sublime.set_timeout(
-            lambda: view.run_command("auto_complete"), 0)
-    except Exception:
-        pass
+        _post(lambda: _if_valid(view,
+                                lambda: view.run_command("auto_complete")))
+    except Exception as e:
+        _log_error('_maybe_refresh_popup', e)
 
 
 class CaEventListener(sublime_plugin.EventListener):
@@ -1400,18 +1632,32 @@ class CaEventListener(sublime_plugin.EventListener):
             return None
         if not _is_cpp(view):
             return None
-        # 性能：限制分析范围（前 400KB，覆盖绝大多数场景）
+        # 性能：按键路径只读一次全文，且窗口降到 200KB（WP3 门槛：全文
+        # 读取 ≤ 1 次且 ≤ 200KB）。clangd 分支复用这份文本，不再二次
+        # substr；缓冲区超过窗口时本回合放弃 clangd（其 LSP 位置按全文
+        # 计算，截断会让结果整体错位），由内置引擎在窗口内分析。
         off = locations[0]
-        cap = 400000
+        cap = 200000
         size = view.size()
-        text = view.substr(sublime.Region(0, min(size, cap)))
-        if off > len(text):
-            # 光标在 400KB 之后：只有 clangd 能安全处理（它需要全文）。
-            # 内置分析仍限制在 400KB 以内。
-            if not _clangd_enabled() or \
-                    size > _CLANGD_MAX_CHARS:
-                return None
+        if size <= cap:
             text = view.substr(sublime.Region(0, size))
+        else:
+            # 大文件：取光标附近窗口（向后留 8KB 让 call_info / 括号配对能
+            # 看到光标后的内容），并把 off 换成窗口内偏移。绝不在光标
+            # 落于窗口之外时直接返回 None——那会让大文件后半段完全没有
+            # 补全（WP3 曾引入该退化）。
+            lead = 8000
+            start = off - (cap - lead)
+            if start < 0:
+                start = 0
+            end = start + cap
+            if end > size:
+                end = size
+                start = max(0, end - cap)
+            text = view.substr(sublime.Region(start, end))
+            off = off - start
+            if off < 0 or off > len(text):
+                return None
         # 补全匹配风格：true=LSP-clangd 风格（默认）；false=严格前缀基础模式
         clangd_style = bool(_s("enable_clangd_style_completion", True))
         # 用户片段/模板片段自 v2.3.4 起交给 Sublime 原生索引提供（见
@@ -1451,7 +1697,10 @@ class CaEventListener(sublime_plugin.EventListener):
                     return None
             # libclang 语义补全：只在后台已加载引擎且 TU 已缓存时使用，
             # 绝不在 UI 线程冷启动/冷解析（PCH 预热后通常 <20ms）。
-            if (size <= 400000 and _libclang_allowed()
+            # 注意上限是 cap 而不是 400000：text 已在上面被截到 cap，
+            # 若文本被截断而 off 是全文偏移，传给 libclang 的 (text, off)
+            # 会错位，产生错误位置的结果。超过窗口的文件直接跳过语义补全。
+            if (size <= cap and _libclang_allowed()
                     and _s("libclang_completion", True)):
                 lib_items = _libclang_completions(view, text, off)
                 if lib_items:
@@ -1464,10 +1713,10 @@ class CaEventListener(sublime_plugin.EventListener):
             _attach_pbds_includes(dicts)
             _stash_includes(view, dicts)
             _clangd_state["stats"]["builtin"] += 1
-            _last_completion_source[view.id()] = u"builtin"
+            _last_completion_source[view.buffer_id()] = u"builtin"
         else:
             _clangd_state["stats"]["clangd"] += 1
-            _last_completion_source[view.id()] = u"clangd"
+            _last_completion_source[view.buffer_id()] = u"clangd"
         if not dicts:
             return None
         if clangd_style:
@@ -1490,19 +1739,22 @@ class CaEventListener(sublime_plugin.EventListener):
         且不缓存、不触发弹窗刷新（避免刷新成空弹窗）。
         """
         st = _clangd_state
-        client = _get_clangd_client(view)
+        # 按键路径：只读已就绪客户端，绝不探测 PATH / 启动进程。
+        client = _get_clangd_client(view, create=False)
         if client is None:
             return None
         fname = view.file_name()
         if not fname:
             return None
-        # on_query_completions 只读了前 400KB。若文件更大，必须重新取
-        # 全文再发给 clangd，否则 LSP 位置/解析结果都会错位。
+        # 按键路径只读一次全文（on_query_completions 的 200KB 窗口）。
+        # LSP 位置按全文计算，截断文本会让结果整体错位，所以缓冲区超出
+        # 窗口时本回合直接放弃 clangd（不再二次 substr），由内置引擎
+        # 在已读窗口内兜底。
         size = view.size()
         if size > _CLANGD_MAX_CHARS:
             return None
         if size != len(text):
-            text = view.substr(sublime.Region(0, size))
+            return None
         if off > len(text):
             return None
         std = _s("cxx_standard", "c++14")
@@ -1538,8 +1790,12 @@ class CaEventListener(sublime_plugin.EventListener):
             sublime.set_timeout(
                 lambda: _maybe_refresh_popup(view, key), 0)
 
-        # 首次补全前确保该文件在 compile_commands.json 中
-        _cdb_update(fname, std)
+        # compile_commands.json 的维护（读盘 + 全量 JSON 重写）不能在
+        # 按键路径上同步做：改为后台线程里补写，补全路径只读已就绪状态。
+        # clangd 首次解析文件时若 CDB 缺条目会退回 fallback 编译模式，
+        # on_activated_async / _warm_clangd_document 早已在后台补齐。
+        threading.Thread(target=_cdb_update_async,
+                         args=(fname, std)).start()
         if not client.is_preamble_ready(fname):
             # preamble 还在构建（c++23 等高档标准 + bits/stdc++.h
             # 冷启动实测可达 10s+）：本回合直接用内置数据库兜底，
@@ -1572,15 +1828,16 @@ class CaEventListener(sublime_plugin.EventListener):
     def on_load_async(self, view):
         self._maybe_lint(view)
         # clangd 预热：延迟 300ms，等编辑器把文件展示稳定后推送全文
-        sublime.set_timeout(
-            lambda: _warm_clangd_document(view), 300)
+        _post(lambda: _if_valid(view, lambda: _warm_clangd_document(view)),
+              300)
 
     def on_activated_async(self, view):
         # 切换标签页时补一次文档同步：clangd 需要当前文本才能给
         # 准确的补全/诊断，尤其是文件在外部被修改后。
         if _is_cpp(view) and _clangd_enabled():
-            sublime.set_timeout(
-                lambda: _warm_clangd_document(view), 50)
+            _post(lambda: _if_valid(view,
+                                    lambda: _warm_clangd_document(view)),
+                  50)
         _schedule_status_hint(view)
 
     # ---- 状态栏：调用签名 / 补全来源 ----
@@ -1864,13 +2121,15 @@ class CaEventListener(sublime_plugin.EventListener):
             t = timers.pop(vid, None)
             if t is not None:
                 t.cancel()
+        bid = view.buffer_id()
         _last_completion_source.pop(vid, None)
+        _last_completion_source.pop(bid, None)
         proc = _lint_procs.pop(vid, None)
         if proc is not None:
             try:
                 proc.kill()
-            except Exception:
-                pass
+            except Exception as e:
+                _log_error('on_close', e)
         _phantom_sets.pop(vid, None)
         _diag_store.pop(vid, None)
         _diag_items.pop(vid, None)
@@ -1878,20 +2137,24 @@ class CaEventListener(sublime_plugin.EventListener):
         _basic_gen.pop(vid, None)
         _lint_state.pop(vid, None)
         _LINT_CACHE.pop(vid, None)
+        _RENDER_FP.pop(vid, None)
+        _CLANGD_PUSH_AT.pop(vid, None)
         # clangd：关闭文档并清理该缓冲的异步补全缓存
         fname = view.file_name()
         client = _clangd_state["client"]
+        if fname:
+            _clangd_state.setdefault("open_docs", {}).pop(fname, None)
         if fname and client is not None:
             try:
                 client.close_document(fname)
-            except Exception:
-                pass
-        bid = view.buffer_id()
+            except Exception as e:
+                _log_error('on_close', e)
         with _clangd_state_lock:
             for k in [k for k in _clangd_state["async_cache"]
                       if k[0] == bid]:
                 _clangd_state["async_cache"].pop(k, None)
             _clangd_state["pending_includes"].pop(bid, None)
+            _clangd_state["pending_paren_fix"].pop(bid, None)
         with _libclang_completion_lock:
             for k in [k for k in _libclang_completion_cache if k[0] == bid]:
                 _libclang_completion_cache.pop(k, None)
@@ -1902,8 +2165,8 @@ class CaEventListener(sublime_plugin.EventListener):
 # ---------------------------------------------------------------------------
 
 _PCH_ROOT = os.path.join(tempfile.gettempdir(), "CppAssistantPCH")
-_PCH_READY = set()     # 已就绪的 pch 签名
-_PCH_BUILDING = set()  # 正在构建中的签名
+_PCH_READY = ca_state.STATE.PCH_READY      # 已就绪的 pch 签名
+_PCH_BUILDING = ca_state.STATE.PCH_BUILDING  # 正在构建中的签名
 _PCH_LOCK = threading.Lock()
 
 # PCH 内容：仅用于生成 .gch；后续通过 -include 命令行挂载
@@ -1916,7 +2179,7 @@ PCH_HEADER_TEXT = (
 )
 
 
-_compiler_version_cache = {}
+_compiler_version_cache = ca_state.STATE.compiler_version_cache
 
 
 def _compiler_version(compiler):
@@ -1973,10 +2236,10 @@ def _sweep_old_pch(keep_sig):
             try:
                 if os.path.isdir(p):
                     shutil.rmtree(p, ignore_errors=True)
-            except OSError:
-                pass
-    except OSError:
-        pass
+            except OSError as e:
+                _log_error("pch sweep remove", e)
+    except OSError as e:
+        _log_error("pch sweep list", e)
 
 
 def _build_pch(compiler, std):
@@ -2077,6 +2340,7 @@ def _lint_open_views():
 
 
 def plugin_loaded():
+    _unloading.clear()
     # 后台预热 PCH 和编译器 include 路径。设置全部按需从 API 读取，
     # 缓存按设置签名自愈，因此不需要 add_on_change 监听。
     if _s("enable_linting", True) and _s("enable_pch", True):
@@ -2354,20 +2618,54 @@ def _compile_with_cmd(cmd, src, workdir, view_id):
             if proc is not None:
                 try:
                     proc.kill()
-                except Exception:
-                    pass
+                except Exception as e:
+                    _log_error('_compile_with_cmd', e)
     except Exception as e:
         _log_error("compiler launch", e)
         out = None
         if proc is not None:
             try:
                 proc.kill()
-            except Exception:
-                pass
+            except Exception as e:
+                _log_error('_compile_with_cmd', e)
     finally:
         if _lint_procs.get(view_id) is proc:
             _lint_procs.pop(view_id, None)
     return out
+
+
+def _commit_compiler_diags(view_id, gen, src, diags, status, ckey):
+    """抽出的 lint 落地：代次校验 + 写状态 + 缓存 + 触发渲染（set_timeout）。
+
+    worker 线程调用；落地在 UI 线程执行。过期代次直接丢弃。返回 None。
+    """
+    src_hash = _source_hash(src)
+
+    def commit():
+        if gen != _lint_gen.get(view_id):
+            return
+        st = _lint_state.setdefault(view_id, {})
+        st["compiler"] = diags
+        st["compiler_src_hash"] = src_hash
+        st["compiler_stale"] = False
+        st["compiler_status"] = status
+        _LINT_CACHE[view_id] = (ckey, diags, status)
+        render_diagnostics(view_id)
+
+    sublime.set_timeout(commit, 0)
+
+
+def _commit_compiler_incomplete(view_id, gen):
+    """超时/失败/被杀：只标 stale + timeout，不伪装 clean。worker 线程调用。"""
+    def commit():
+        if gen != _lint_gen.get(view_id):
+            return
+        st = _lint_state.setdefault(view_id, {})
+        st["compiler_stale"] = True
+        st["compiler_status"] = "timeout"
+        render_diagnostics(view_id)
+
+    sublime.set_timeout(commit, 0)
 
 
 def _lint_work(view_id, src, workdir, fname, gen, ckey):
@@ -2403,18 +2701,7 @@ def _lint_work(view_id, src, workdir, fname, gen, ckey):
         else:
             diags = _basic_diags(ca_engine.basic_checks(src))
 
-        def done_nc():
-            if gen != _lint_gen.get(view_id):
-                return
-            st = _lint_state.setdefault(view_id, {})
-            st["compiler"] = diags
-            st["compiler_src_hash"] = _source_hash(src)
-            st["compiler_stale"] = False
-            st["compiler_status"] = "basic_only"
-            _LINT_CACHE[view_id] = (ckey, diags, "basic_only")
-            render_diagnostics(view_id)
-
-        sublime.set_timeout(done_nc, 0)
+        _commit_compiler_diags(view_id, gen, src, diags, "basic_only", ckey)
         return
 
     cmd = [compiler, "-fsyntax-only",
@@ -2454,8 +2741,8 @@ def _lint_work(view_id, src, workdir, fname, gen, ckey):
                 os.remove(pch_gch)
                 if pch_hdr and os.path.isfile(pch_hdr):
                     os.remove(pch_hdr)
-            except OSError:
-                pass
+            except OSError as e:
+                _log_error("pch remove stale", e)
             _PCH_READY.discard(
                 _pch_paths(compiler, str(_s("cxx_standard", "c++14")))[0])
             std = str(_s("cxx_standard", "c++14"))
@@ -2470,35 +2757,22 @@ def _lint_work(view_id, src, workdir, fname, gen, ckey):
     if out is None:
         # 超时、启动失败或被新检查取代都不能表现为 clean。仅当前代次
         # 负责更新状态；被取代的旧代次直接丢弃。
-        def done_incomplete():
-            if gen != _lint_gen.get(view_id):
-                return
-            st = _lint_state.setdefault(view_id, {})
-            st["compiler_stale"] = True
-            st["compiler_status"] = "timeout"
-            render_diagnostics(view_id)
-
-        sublime.set_timeout(done_incomplete, 0)
+        _commit_compiler_incomplete(view_id, gen)
         return
     text = _decode(out)
     entries = ca_engine.parse_compiler_output(text)
     diags = []
     for entry in entries:
-        entry["tier"] = "compiler"
-        diags.append(entry)
-
-    def done():
-        if gen != _lint_gen.get(view_id):
-            return
-        st = _lint_state.setdefault(view_id, {})
-        st["compiler"] = diags
-        st["compiler_src_hash"] = _source_hash(src)
-        st["compiler_stale"] = False
-        st["compiler_status"] = "ok"
-        _LINT_CACHE[view_id] = (ckey, diags, "ok")
-        render_diagnostics(view_id)
-
-    sublime.set_timeout(done, 0)
+        diags.append(ca_types.Diagnostic(
+            file=entry.get("file") or "",
+            line=entry.get("line"), col=entry.get("col"),
+            sev=entry.get("sev") or 0,
+            sev_en=entry.get("sev_en") or "error",
+            code=entry.get("code") or "",
+            msg=entry.get("msg") or "", zh=entry.get("zh") or "",
+            ctx=entry.get("ctx") or "", ctx_zh=entry.get("ctx_zh") or "",
+            notes=entry.get("notes"), tier="compiler"))
+    _commit_compiler_diags(view_id, gen, src, diags, "ok", ckey)
 
 
 def _lint_work_libclang(view_id, src, workdir, fname, gen, ckey):
@@ -2515,18 +2789,7 @@ def _lint_work_libclang(view_id, src, workdir, fname, gen, ckey):
         _lint_work(view_id, src, workdir, fname, gen, ckey)
         return
 
-    def done():
-        if gen != _lint_gen.get(view_id):
-            return
-        st = _lint_state.setdefault(view_id, {})
-        st["compiler"] = diags
-        st["compiler_src_hash"] = _source_hash(src)
-        st["compiler_stale"] = False
-        st["compiler_status"] = "ok"
-        _LINT_CACHE[view_id] = (ckey, diags, "ok")
-        render_diagnostics(view_id)
-
-    sublime.set_timeout(done, 0)
+    _commit_compiler_diags(view_id, gen, src, diags, "ok", ckey)
 
 
 def _source_hash(src):
@@ -2552,13 +2815,13 @@ def _basic_diags(problems):
     """
     out = []
     for (ln, cl, sv, en, zh) in problems:
-        out.append({
-            "line": ln, "col": int(cl) + 1,
-            "sev_en": "error" if sv == "error" else "warning",
-            "msg": en, "zh": zh,
-            "ctx": "", "ctx_zh": "", "notes": [],
-            "tier": "basic",
-        })
+        sev_num = 1 if sv == "error" else 2
+        out.append(ca_types.Diagnostic(
+            line=ln, col=int(cl) + 1,
+            sev=sev_num,
+            sev_en="error" if sv == "error" else "warning",
+            msg=en, zh=zh,
+            tier="basic"))
     return out
 
 
@@ -2579,13 +2842,13 @@ def _merge_fast_diags(basic, fast):
         if key in seen:
             continue
         seen.add(key)
-        out.append({
-            "line": d.get("line"), "col": int(d.get("col") or 0) + 1,
-            "sev_en": "error" if d.get("severity") == "error" else "warning",
-            "msg": d.get("en"), "zh": d.get("zh"),
-            "ctx": "", "ctx_zh": "", "notes": [],
-            "tier": "basic", "code": d.get("code") or "",
-        })
+        is_err = d.get("severity") == "error"
+        out.append(ca_types.Diagnostic(
+            line=d.get("line"), col=int(d.get("col") or 0) + 1,
+            sev=1 if is_err else 2,
+            sev_en="error" if is_err else "warning",
+            msg=d.get("en"), zh=d.get("zh"),
+            tier="basic", code=d.get("code") or ""))
     return out
 
 
@@ -2671,8 +2934,8 @@ def _incomplete_member_line(view):
         if re.search(r"(?:\.|->)\s*[A-Za-z_]\w*$", before) or \
                 re.search(r"(?:\.|->)\s*$", before):
             return view.rowcol(pt)[0] + 1
-    except Exception:
-        pass
+    except Exception as e:
+        _log_error('_incomplete_member_line', e)
     return 0
 
 
@@ -2714,8 +2977,8 @@ def run_lint(view):
     if old is not None:
         try:
             old.kill()
-        except Exception:
-            pass
+        except Exception as e:
+            _log_error('run_lint', e)
     if cached and cached[0] == ckey:
         # 文本与设置都没变：直接复用上次结果，零延迟。状态随缓存条目
         # 保留（无编译器时是 basic_only，不能伪装成编译器 ok）。
@@ -2727,8 +2990,9 @@ def run_lint(view):
         return
     st["compiler_stale"] = True
     st["compiler_status"] = "pending"
-    if compiler is not None or str(_s("lint_engine", "compiler")) == "libclang":
-        view.set_status("ca_diag", _STATUS_LINTING[_display_language()])
+    # 状态栏只由 render_diagnostics 写（诊断计数的唯一写入者）：linting
+    # 作为渲染输入（compiler_status == "pending"），不再在这里直写。
+    render_diagnostics(vid)
     if str(_s("lint_engine", "compiler")) == "libclang" and \
             _libclang_allowed():
         th = threading.Thread(target=_lint_work_libclang,
@@ -2740,23 +3004,10 @@ def run_lint(view):
     th.start()
 
 
-_PHANTOM_TMPL = (
-    '<body id="ca-diag">'
-    '<style>'
-    'div.ca {{ font-size: 0.85rem; padding: 0 0.4rem;'
-    ' color: var(--{color}); }}'
-    '</style>'
-    '<div class="ca">{icon} {text}</div>'
-    '</body>'
-)
-
 
 # 诊断文本里按语言取用的固定片段（诊断内容本身由 ca_engine 提供双语）
 _BASIC_TAG = {"en": u"[instant]", "zh": u"[即时检查]",
               "both": u"[instant / 即时检查]"}
-_STATUS_COUNT = {"en": u"\u2716 %d error  \u26a0 %d warning",
-                 "zh": u"\u2716 %d 错误  \u26a0 %d 警告",
-                 "both": u"\u2716 %d 错误(error)  \u26a0 %d 警告(warning)"}
 _STATUS_CLEAN = {"en": u"\u2714 no syntax errors",
                  "zh": u"\u2714 无语法错误",
                  "both": u"\u2714 无语法错误(no errors)"}
@@ -2800,6 +3051,49 @@ def _diag_identity(d):
             d.get("code") or "", d.get("msg") or "")
 
 
+def _diagnostics_stale(st, view_id=None):
+    """诊断是否已过期：编译器结果过期、clangd 客户端已死，或 30s 无推送。"""
+    if bool(st.get("compiler_stale")):
+        return True
+    client = _clangd_state.get("client")
+    clangd_engine = str(_s("lint_engine", "compiler")) == "clangd"
+    if client is not None:
+        try:
+            if not client.is_ready():
+                return True
+        except Exception:
+            return True
+    elif clangd_engine and st.get("clangd"):
+        # 引擎要求 clangd 但客户端已缺席：旧 clangd 波浪线不能当真。
+        return True
+    if clangd_engine and view_id is not None and st.get("clangd"):
+        pushed = _CLANGD_PUSH_AT.get(view_id)
+        if pushed is not None and time.time() - pushed > _CLANGD_STALE_AFTER:
+            return True
+    return False
+
+
+def _diag_for_text(d, view):
+    """给诊断补上文件名（面板 / 剪贴板 / popup 共用 ca_ui.format_diag）。"""
+    if d.get("file"):
+        return d
+    nd = dict(d)
+    nd["file"] = view.file_name() or u"<untitled>"
+    return nd
+
+
+def _diag_note_for_text(d, note, view):
+    """给 note 补上位置与文件名。"""
+    nd = dict(note or {})
+    if not nd.get("file"):
+        nd["file"] = d.get("file") or view.file_name() or u"<untitled>"
+    if nd.get("line") is None:
+        nd["line"] = d.get("line")
+    if nd.get("col") is None:
+        nd["col"] = d.get("col")
+    return nd
+
+
 def render_diagnostics(view_id):
     """合并两级检查结果，按精确诊断身份去重后渲染。"""
     view = _view_by_id(view_id)
@@ -2810,31 +3104,51 @@ def render_diagnostics(view_id):
 
     st = _lint_state.get(view_id, {})
     comp = st.get("compiler") or []
+    clangd_diags = st.get("clangd") or []
+    basic_diags = list(st.get("basic") or [])
 
     # Apply diagnostic filters.  translate_message() removes the [-W...]
     # suffix, so match against the preserved "code" field rather than msg.
     filters = set(_diag_filter_codes())
     if filters:
-        filtered_comp = []
-        for d in comp:
-            code = _normalize_diag_filter(d.get("code"))
-            if code and code in filters:
-                continue
-            filtered_comp.append(d)
-        comp = filtered_comp
+        def _filter(src):
+            out = []
+            for d in src:
+                code = _normalize_diag_filter(d.get("code"))
+                if code and code in filters:
+                    continue
+                out.append(d)
+            return out
+        comp = _filter(comp)
+        clangd_diags = _filter(clangd_diags)
+        basic_diags = _filter(basic_diags)
 
     incomplete_line = _incomplete_member_line(view)
+    # WP4 诊断分槽合并：来源优先级 clangd > compiler > basic；同一
+    # (line, col) 重叠时按 tier 优先级取一，消除双画与互相覆盖闪跳。
     diags = []
+    occupied = set()
     seen = set()
-    for d in comp + list(st.get("basic") or []):
-        if incomplete_line and d.get("line") == incomplete_line and \
-                _MEMBER_ERROR_RE.search(d.get("msg") or ""):
-            continue
-        key = _diag_identity(d)
-        if key in seen:
-            continue
-        seen.add(key)
-        diags.append(d)
+    for source, src_diags in (("clangd", clangd_diags),
+                              ("compiler", comp),
+                              ("basic", basic_diags)):
+        for d in src_diags:
+            if incomplete_line and d.get("line") == incomplete_line and \
+                    _MEMBER_ERROR_RE.search(d.get("msg") or ""):
+                continue
+            key = _diag_identity(d)
+            if key in seen:
+                continue
+            pos = (d.get("line"), d.get("col"))
+            # 两个确认级来源（clangd 与 compiler）在同一 (line, col) 重叠时
+            # 按 tier 优先级取一（clangd 优先），消除双画；基础级是独立
+            # 启发式猜测，仅按 identity 去重（既有的同位置启发式保留约定）。
+            if source != "basic" and pos in occupied:
+                continue
+            seen.add(key)
+            if source != "basic":
+                occupied.add(pos)
+            diags.append(d)
     diags.sort(key=lambda x: (x["line"], x["col"]))
     _diag_items[view.id()] = diags
 
@@ -2854,7 +3168,9 @@ def render_diagnostics(view_id):
     n_err = n_warn = 0
     max_pt = view.size()
     lang = _display_language()
-    compiler_stale = bool(st.get("compiler_stale"))
+    # 诚实 stale：编译器结果过期，或 clangd 客户端 dead / 30s 无推送。
+    stale = _diagnostics_stale(st, view_id)
+    compiler_stale = bool(st.get("compiler_stale")) or stale
     show_ph = bool(_s("show_phantoms", False))
     # gutter 图标（参考 LSP-clangd）：优先用 LSP 的 PNG 图标
     # （Packages/LSP/icons/error.png | warning.png，已装 LSP 时），否则退回
@@ -2906,65 +3222,54 @@ def render_diagnostics(view_id):
             text = u"%s %s" % (_BASIC_TAG[lang], text)
         elif compiler_stale:
             text += _STATUS_STALE[lang]
-        icon = u"\u2716" if is_err else u"\u26a0"
-        color = "redish" if is_err else "yellowish"
         # 内联 phantom：仅确认级 + 用户显式开启（默认关，消息走悬停/面板）
         if show_ph and not provisional and len(phantoms) < 40:
-            # 诊断里经常出现 std::vector<int>、& 等 HTML 敏感字符，
-            # 不转义会被 phantom 当成标签解析。
-            html_text = _html_escape(text).replace("\n", "<br>")
-            body = _PHANTOM_TMPL.format(color=color, icon=icon,
-                                        text=html_text)
             phantoms.append(sublime.Phantom(
-                region, body, sublime.LAYOUT_BELOW))
-        # 面板输出
-        tag = _SEV_TAG[lang][bool(is_err)]
-        ctx = ca_engine.format_message(d.get("ctx"), d.get("ctx_zh"), lang)
-        panel_lines.append(u"%s %s%s  %s" % (
-            tag, ctx, _loc_str(lang, d["line"], d["col"]),
-            text.replace("\n", " ")))
+                region,
+                ca_ui.phantom_html("error" if is_err else "warning", text),
+                sublime.LAYOUT_BELOW))
+        # 面板输出（与剪贴板 / popup 共用 ca_ui.format_diag）
+        panel_lines.append(ca_ui.format_diag(_diag_for_text(d, view), lang))
         for note in (d.get("notes") or []):
-            note_text = ca_engine.format_message(
-                note.get("msg"), note.get("zh"), lang)
-            panel_lines.append(u"    note %s  %s" % (
-                _loc_str(lang, note.get("line", d["line"]),
-                         note.get("col", d["col"])),
-                note_text.replace("\n", " ")))
+            panel_lines.append(u"    note " + ca_ui.format_note(
+                _diag_note_for_text(d, note, view), lang))
 
     flags = (sublime.DRAW_SQUIGGLY_UNDERLINE | sublime.DRAW_NO_FILL |
              sublime.DRAW_NO_OUTLINE)
-    for key in ("ca_errors", "ca_warnings",
-                "ca_prov_errors", "ca_prov_warnings"):
-        view.erase_regions(key)
-    if err_regions:
-        view.add_regions("ca_errors", err_regions, "region.redish", "", flags)
-    if warn_regions:
-        view.add_regions("ca_warnings", warn_regions, "region.yellowish",
-                         "", flags)
-    # 即时基础级：只画波浪线（与确认级同色但独立 region，不出 phantom，
-    # 视觉上更轻，暗示"这是即时猜测，编译器尚未确认"）
-    if prov_err_regions:
-        view.add_regions("ca_prov_errors", prov_err_regions, "region.redish",
-                         "", flags)
-    if prov_warn_regions:
-        view.add_regions("ca_prov_warnings", prov_warn_regions,
-                         "region.yellowish", "", flags)
-    # gutter 图标：独立 region（参考 LSP：图标与波浪线分开画），用内置 icon
-    # 名 + LSP 的 DIAGNOSTIC_ICON_FLAGS（不进 minimap、无填充/描边、不进撤销栈）。
-    # 用 getattr 防御：个别 ST 版本若未在模块级暴露 NO_UNDO/HIDE_ON_MINIMAP，
-    # 退化为 0（无副作用），绝不因缺常量而让整段渲染抛错。
     icon_flags = (getattr(sublime, "HIDE_ON_MINIMAP", 0) |
                   getattr(sublime, "DRAW_NO_FILL", 0) |
                   getattr(sublime, "DRAW_NO_OUTLINE", 0) |
                   getattr(sublime, "NO_UNDO", 0))
-    for key in ("ca_errors_icon", "ca_warnings_icon"):
+    err_scope = ca_ui.scope_for(True, False, stale)
+    warn_scope = ca_ui.scope_for(False, False, stale)
+    prov_err_scope = ca_ui.scope_for(True, True, stale)
+    prov_warn_scope = ca_ui.scope_for(False, True, stale)
+
+    # WP4 渲染指纹：按 (key, region 列表) 跳过未变化的 erase/add_regions。
+    fp = _RENDER_FP.setdefault(view.id(), {})
+
+    def _apply_regions(key, regions, scope, icon, region_flags):
+        sig = (scope, icon, region_flags,
+               tuple((r.begin(), r.end()) for r in regions))
+        if fp.get(key) == sig:
+            return
+        fp[key] = sig
         view.erase_regions(key)
-    if err_icon_regions and err_icon:
-        view.add_regions("ca_errors_icon", err_icon_regions, "region.redish",
-                         err_icon, icon_flags)
-    if warn_icon_regions and warn_icon:
-        view.add_regions("ca_warnings_icon", warn_icon_regions,
-                         "region.yellowish", warn_icon, icon_flags)
+        if regions:
+            view.add_regions(key, regions, scope, icon, region_flags)
+
+    _apply_regions("ca_errors", err_regions, err_scope, "", flags)
+    _apply_regions("ca_warnings", warn_regions, warn_scope, "", flags)
+    _apply_regions("ca_prov_errors", prov_err_regions,
+                   prov_err_scope, "", flags)
+    _apply_regions("ca_prov_warnings", prov_warn_regions,
+                   prov_warn_scope, "", flags)
+    _apply_regions("ca_errors_icon",
+                   err_icon_regions if err_icon else [],
+                   err_scope, err_icon, icon_flags)
+    _apply_regions("ca_warnings_icon",
+                   warn_icon_regions if warn_icon else [],
+                   warn_scope, warn_icon, icon_flags)
 
     ps = _phantom_sets.get(view.id())
     if ps is None or not show_ph:
@@ -2976,28 +3281,29 @@ def render_diagnostics(view_id):
             _phantom_sets[view.id()] = ps
         ps.update(phantoms)
 
-    if st.get("compiler_status") == "timeout":
-        status = _STATUS_TIMEOUT[lang]
-        if n_err or n_warn:
-            status += u" — " + (_STATUS_COUNT[lang] % (n_err, n_warn))
-        view.set_status("ca_diag", status)
-    elif st.get("compiler_status") == "basic_only":
+    # ---- 状态栏：诊断计数的唯一写入者（ca_ui.status_segments）----
+    cstatus = st.get("compiler_status")
+    note = None
+    if cstatus == "timeout":
+        note = _STATUS_TIMEOUT[lang]
+    elif cstatus == "basic_only":
         # 无编译器：状态栏始终如实标注，干净文件也不再静默为空。
-        status = _STATUS_BASIC_ONLY[lang]
-        if n_err or n_warn:
-            status += u" — " + (_STATUS_COUNT[lang] % (n_err, n_warn))
-        view.set_status("ca_diag", status)
-    elif n_err or n_warn:
-        status = _STATUS_COUNT[lang] % (n_err, n_warn)
-        if compiler_stale:
-            status += _STATUS_STALE[lang]
-        view.set_status("ca_diag", status)
+        note = _STATUS_BASIC_ONLY[lang]
+    elif cstatus == "pending":
+        note = _STATUS_LINTING[lang]
     elif compiler_stale:
-        view.set_status("ca_diag", _STATUS_PENDING[lang])
-    elif comp or st.get("basic"):
-        view.set_status("ca_diag", _STATUS_CLEAN[lang])
+        note = _STATUS_PENDING[lang]
+    elif not (n_err or n_warn) and (comp or st.get("basic")):
+        note = _STATUS_CLEAN[lang]
+    if note or n_err or n_warn:
+        status = ca_ui.status_segments(
+            engine=str(_s("lint_engine", "compiler")),
+            counts=(n_err, n_warn), note=note)
+        if compiler_stale and cstatus != "pending":
+            status += _STATUS_STALE[lang]
     else:
-        view.set_status("ca_diag", "")
+        status = u""
+    view.set_status(ca_ui.STATUS_KEY, status)
 
     _diag_store[view.id()] = panel_lines
 
@@ -3014,27 +3320,12 @@ def _view_by_id(vid):
 # clangd hover 悬停文档 / signature help 函数签名提示
 # ---------------------------------------------------------------------------
 
-_sig_timers = {}   # view_id -> threading.Timer（签名提示防抖）
+_sig_timers = ca_state.STATE.sig_timers   # view_id -> threading.Timer（签名提示防抖）
 
 
 def _html_escape(s):
-    return (s.replace("&", "&amp;").replace("<", "&lt;")
-            .replace(">", "&gt;"))
-
-
-_POPUP_STYLE = (
-    '<style>'
-    'body { margin: 0; padding: 0.35rem 0.5rem; }'
-    'pre { margin: 0; font-family: Consolas, monospace;'
-    ' white-space: pre-wrap; }'
-    'div.sig-active { font-family: Consolas, monospace;'
-    ' padding: 0.1rem 0; font-weight: bold; }'
-    'div.sig-other { font-family: Consolas, monospace;'
-    ' opacity: 0.6; }'
-    'div.sig-doc { margin-top: 0.3rem; white-space: pre-wrap;'
-    ' opacity: 0.85; }'
-    '</style>'
-)
+    """HTML 转义（单一实现：ca_ui.html_escape，含引号）。"""
+    return ca_ui.html_escape(s)
 
 # 这些控制流关键字的括号内不弹签名提示
 _SIG_KEYWORD_BLACKLIST = frozenset((
@@ -3066,7 +3357,7 @@ class CaHoverCommand(sublime_plugin.TextCommand):
         view = self.view
         if not body:
             return
-        html = _POPUP_STYLE + '<pre>%s</pre>' % _html_escape(body)
+        html = ca_ui.popup_html(None, body)
         try:
             view.show_popup(html, sublime.HIDE_ON_MOUSE_MOVE_AWAY,
                             location=point, max_width=640)
@@ -3083,20 +3374,22 @@ class CaSignaturePopupCommand(sublime_plugin.TextCommand):
         if not got:
             return
         lines = got.get("lines") or []
-        html_parts = [_POPUP_STYLE]
+        body_parts = []
         for label, active in lines:
-            esc = _html_escape(label)
+            esc = ca_ui.html_escape(label)
             if active:
-                html_parts.append(
+                body_parts.append(
                     '<div class="sig-active">\u276f %s</div>' % esc)
             else:
-                html_parts.append('<div class="sig-other">%s</div>' % esc)
+                body_parts.append('<div class="sig-other">%s</div>' % esc)
         doc = got.get("doc")
         if doc:
-            html_parts.append(
-                '<div class="sig-doc">%s</div>' % _html_escape(doc))
+            body_parts.append(
+                '<div class="sig-doc">%s</div>' % ca_ui.html_escape(doc))
+        html = ca_ui.popup_html(None, u"".join(body_parts),
+                                body_is_html=True)
         try:
-            view.show_popup("".join(html_parts),
+            view.show_popup(html,
                             sublime.HIDE_ON_MOUSE_MOVE_AWAY, max_width=640)
             _clangd_state["sig_active"] = True
         except Exception as e:
@@ -3153,8 +3446,8 @@ def _gutter_icons(marker):
                 for h in (sublime.find_resources(name) or []):
                     if h.startswith("Packages/LSP/icons/"):
                         return h
-        except Exception:
-            pass
+        except Exception as e:
+            _log_error('_lsp_png', e)
         return None
 
     if "/" in marker or marker.endswith(".png"):
@@ -3175,7 +3468,7 @@ def _show_diag_popup(view, point):
         if not diags:
             return
         lang = _display_language()
-        parts = [_POPUP_STYLE]
+        parts = []
         for d in diags[:5]:
             text = ca_engine.format_message(d.get("msg"), d.get("zh"), lang)
             is_err = d.get("sev_en") in ("error", "fatal error")
@@ -3184,9 +3477,12 @@ def _show_diag_popup(view, point):
             head = u"%s%s" % (tag, _BASIC_TAG[lang] if provisional else u"")
             loc = _loc_str(lang, d.get("line"), d.get("col"))
             parts.append(u'<div><b>%s</b> %s</div><pre>%s</pre>' % (
-                _html_escape(head), _html_escape(loc), _html_escape(text)))
-        view.show_popup(u"".join(parts), sublime.HIDE_ON_MOUSE_MOVE_AWAY,
-                        location=point, max_width=640)
+                ca_ui.html_escape(head), ca_ui.html_escape(loc),
+                ca_ui.html_escape(text)))
+        view.show_popup(
+            ca_ui.popup_html(None, u"".join(parts), body_is_html=True),
+            sublime.HIDE_ON_MOUSE_MOVE_AWAY,
+            location=point, max_width=640)
         _clangd_state["sig_active"] = False
     except Exception as e:
         _log_error("diag hover popup", e)
@@ -3282,8 +3578,8 @@ def _show_local_signature(view, point, text, change_count):
                 try:
                     if view.is_popup_visible():
                         view.hide_popup()
-                except Exception:
-                    pass
+                except Exception as e:
+                    _log_error('_show_local_signature', e)
             return
         signature = info.signature or (u"%s(...)" % info.name)
         doc = None
@@ -3354,8 +3650,8 @@ def run_signature_help(view):
                 try:
                     if view.is_popup_visible():
                         view.hide_popup()
-                except Exception:
-                    pass
+                except Exception as e:
+                    _log_error('run_signature_help', e)
             return
         size = view.size()
         if size > _CLANGD_MAX_CHARS:
@@ -3422,12 +3718,12 @@ class CaSetDisplayLanguageCommand(sublime_plugin.ApplicationCommand):
 
     def run(self, lang):
         if lang not in ("en", "zh", "both"):
-            sublime.status_message(
+            _notify(
                 "[CppAssistant] invalid language: %s" % lang)
             return
         _set_setting("display_language", lang)
         _refresh_cpp_views()
-        sublime.status_message("[CppAssistant] diagnostic language: %s" % lang)
+        _notify("[CppAssistant] diagnostic language: %s" % lang)
         # Menu language follows the diagnostic language; "both" keeps the
         # English menu because a bilingual menu is not practical.
         menu_lang = "zh" if lang == "zh" else "en"
@@ -3449,7 +3745,7 @@ class CaSetLanguageCommand(sublime_plugin.ApplicationCommand):
 
     def run(self, lang):
         if lang not in ("en", "zh", "both"):
-            sublime.status_message(
+            _notify(
                 "[CppAssistant] invalid language: %s" % lang)
             return
         _set_setting("display_language", lang)
@@ -3459,7 +3755,7 @@ class CaSetLanguageCommand(sublime_plugin.ApplicationCommand):
         _refresh_cpp_views()
         label = {"en": "English", "zh": u"简体中文",
                  "both": "English / 中文"}.get(lang, lang)
-        sublime.status_message("[CppAssistant] language: %s" % label)
+        _notify("[CppAssistant] language: %s" % label)
 
     def is_checked(self, lang=None):
         return _display_language() == lang
@@ -3473,7 +3769,7 @@ class CaToggleMenuLanguageCommand(sublime_plugin.ApplicationCommand):
         new_lang = "en" if current == "zh" else "zh"
         _set_setting("menu_language", new_lang)
         _sync_menu_language(new_lang)
-        sublime.status_message(
+        _notify(
             "[CppAssistant] menu language: %s"
             % ("中文" if new_lang == "zh" else "English"))
 
@@ -3487,13 +3783,13 @@ class CaSetCompletionModeCommand(sublime_plugin.ApplicationCommand):
 
     def run(self, mode):
         if mode not in ("clangd", "basic"):
-            sublime.status_message(
+            _notify(
                 "[CppAssistant] invalid completion mode: %s" % mode)
             return
         if not _set_setting("enable_clangd_style_completion",
                             mode == "clangd"):
             return
-        sublime.status_message("[CppAssistant] completion mode: %s" % mode)
+        _notify("[CppAssistant] completion mode: %s" % mode)
 
     def is_checked(self, mode=None):
         return bool(_s("enable_clangd_style_completion", True)) == \
@@ -3510,7 +3806,7 @@ class CaSetCompletionEngineCommand(sublime_plugin.ApplicationCommand):
 
     def run(self, engine):
         if engine not in _ENGINE_MODES:
-            sublime.status_message(
+            _notify(
                 "[CppAssistant] invalid completion engine: %s" % engine)
             return
         if not _set_setting("completion_engine", engine):
@@ -3524,7 +3820,7 @@ class CaSetCompletionEngineCommand(sublime_plugin.ApplicationCommand):
         label = {"builtin": "builtin (pure Python, no clangd)",
                  "auto": "auto (clangd when available)",
                  "clangd": "clangd"}.get(engine, engine)
-        sublime.status_message("[CppAssistant] completion engine: %s" % label)
+        _notify("[CppAssistant] completion engine: %s" % label)
 
     def is_checked(self, engine=None):
         return _completion_engine() == engine
@@ -3541,7 +3837,7 @@ class CaSetLintEngineCommand(sublime_plugin.ApplicationCommand):
 
     def run(self, engine):
         if engine not in ("compiler", "clangd", "libclang"):
-            sublime.status_message(
+            _notify(
                 "[CppAssistant] invalid lint engine: %s" % engine)
             return
 
@@ -3574,7 +3870,7 @@ class CaSetLintEngineCommand(sublime_plugin.ApplicationCommand):
             th = threading.Thread(target=_semantic_engine)
             th.daemon = True
             th.start()
-        sublime.status_message(
+        _notify(
             "[CppAssistant] lint engine: %s%s" % (engine, note))
 
     def is_checked(self, engine=None):
@@ -3613,13 +3909,13 @@ class CaCopyDiagnosticCommand(sublime_plugin.TextCommand):
         vid = view.id()
         diags = _diag_items.get(vid, [])
         if not diags:
-            sublime.status_message("No diagnostics to copy")
+            _notify("No diagnostics to copy")
             return
 
         # Get current cursor position
         sel = view.sel()
         if not sel:
-            sublime.status_message("No selection")
+            _notify("No selection")
             return
         cursor = sel[0].begin()
         row, col = view.rowcol(cursor)
@@ -3628,31 +3924,18 @@ class CaCopyDiagnosticCommand(sublime_plugin.TextCommand):
         # Find diagnostics on current line; prefer errors over warnings.
         line_diags = [d for d in diags if d.get("line") == current_line]
         if not line_diags:
-            sublime.status_message("No diagnostic on current line")
+            _notify("No diagnostic on current line")
             return
         line_diags.sort(
             key=lambda d: 0 if d.get("sev_en") in ("error", "fatal error")
             else 1)
         diag = line_diags[0]
 
-        # Format: [file:line:col] Severity: message (zh)
-        fname = view.file_name() or "<untitled>"
-        sev = diag.get("sev_en", "error")
-        severity = "Error" if sev in ("error", "fatal error") else "Warning"
-        message = diag.get("msg") or diag.get("zh") or ""
-        message_zh = diag.get("zh") or ""
-
-        parts = []
-        parts.append("[%s:%d:%d]" % (fname, current_line,
-                                     diag.get("col", 1)))
-        parts.append("%s:" % severity)
-        parts.append(message)
-        if message_zh and message_zh != message:
-            parts.append("(%s)" % message_zh)
-
-        text = " ".join(parts)
+        # 与诊断面板共用 ca_ui.format_diag（单一文本格式）
+        text = ca_ui.format_diag(_diag_for_text(diag, view),
+                                 _display_language())
         sublime.set_clipboard(text)
-        sublime.status_message("Diagnostic copied to clipboard")
+        _notify("Diagnostic copied to clipboard")
 
 
 class CaShowEngineStatusCommand(sublime_plugin.TextCommand):
@@ -3775,7 +4058,7 @@ class CaTogglePhantomsCommand(sublime_plugin.ApplicationCommand):
         new = not bool(_s("show_phantoms", False))
         _set_setting("show_phantoms", new)
         _refresh_cpp_views()
-        sublime.status_message("[CppAssistant] inline phantoms: %s" %
+        _notify("[CppAssistant] inline phantoms: %s" %
                                ("on" if new else "off"))
 
     def is_checked(self):
@@ -3828,8 +4111,8 @@ def _run_clang_format(src, clang_format, style, extra_args=None):
         if proc is not None:
             try:
                 proc.kill()
-            except Exception:
-                pass
+            except Exception as e:
+                _log_error('_run_clang_format', e)
     if out is not None and proc is not None and proc.returncode == 0:
         return _decode(out)
     if err:
@@ -3877,7 +4160,7 @@ class CaFormatDocumentCommand(sublime_plugin.TextCommand):
     def run(self, edit, sync=False):
         view = self.view
         if not _is_cpp(view):
-            view.set_status("ca_fmt", _msg(u"only C/C++ files are supported", u"仅支持 C/C++ 文件"))
+            _set_status(view, "ca_fmt", _msg(u"only C/C++ files are supported", u"仅支持 C/C++ 文件"))
             return
         src = view.substr(sublime.Region(0, view.size()))
         if not src.strip():
@@ -3898,7 +4181,7 @@ class CaFormatDocumentCommand(sublime_plugin.TextCommand):
                         new_text, engine_name)
             return
 
-        view.set_status("ca_fmt", _msg(u"formatting...", u"正在格式化..."))
+        _status_transient(view, _msg(u"formatting...", u"正在格式化..."))
 
         def worker():
             try:
@@ -3906,7 +4189,7 @@ class CaFormatDocumentCommand(sublime_plugin.TextCommand):
             except Exception as e:
                 _log_error("format document", e)
                 sublime.set_timeout(
-                    lambda: view.set_status(
+                    lambda: _set_status(view, 
                         "ca_fmt", _msg(u"format failed", u"格式化失败")),
                     0)
                 return
@@ -3923,12 +4206,12 @@ class CaFormatDocumentCommand(sublime_plugin.TextCommand):
             if not view.is_valid():
                 return
             if view.change_count() != change_count:
-                view.set_status("ca_fmt",
+                _set_status(view, "ca_fmt",
                                 _msg(u"cancelled: buffer changed",
                                      u"已取消：缓冲区已更改"))
                 return
             if new_text == src:
-                view.set_status("ca_fmt", _msg(
+                _set_status(view, "ca_fmt", _msg(
                     u"no changes, already jiangly style",
                     u"无需修改，已是 jiangly 风格"))
                 return
@@ -3938,7 +4221,7 @@ class CaFormatDocumentCommand(sublime_plugin.TextCommand):
             view.sel().clear()
             view.sel().add(sublime.Region(pt, pt))
             view.show_at_center(pt)
-            view.set_status(
+            _set_status(view, 
                 "ca_fmt", _msgf(u"formatted with jiangly style (%s)",
                                 u"已按 jiangly 风格格式化（%s）", engine_name))
         except Exception as e:
@@ -3980,7 +4263,7 @@ class CaFormatSelectionCommand(sublime_plugin.TextCommand):
     def run(self, edit, sync=False):
         view = self.view
         if not _is_cpp(view):
-            view.set_status("ca_fmt", _msg(u"only C/C++ files are supported", u"仅支持 C/C++ 文件"))
+            _set_status(view, "ca_fmt", _msg(u"only C/C++ files are supported", u"仅支持 C/C++ 文件"))
             return
         selections = view.sel()
         if not selections:
@@ -4006,8 +4289,8 @@ class CaFormatSelectionCommand(sublime_plugin.TextCommand):
             self._apply(view, src, change_count, start_pt, end_pt, *result)
             return
 
-        view.set_status("ca_fmt",
-                        _msg(u"formatting selection...", u"正在格式化选区..."))
+        _status_transient(
+            view, _msg(u"formatting selection...", u"正在格式化选区..."))
 
         def worker():
             try:
@@ -4017,7 +4300,7 @@ class CaFormatSelectionCommand(sublime_plugin.TextCommand):
             except Exception as e:
                 _log_error("format selection", e)
                 sublime.set_timeout(
-                    lambda: view.set_status(
+                    lambda: _set_status(view, 
                         "ca_fmt", _msg(u"format failed", u"格式化失败")), 0)
                 return
             sublime.set_timeout(
@@ -4049,10 +4332,10 @@ class CaFormatSelectionCommand(sublime_plugin.TextCommand):
             if not view.is_valid():
                 return
             if view.change_count() != change_count:
-                view.set_status("ca_fmt", _msg(u"cancelled: buffer changed", u"已取消：缓冲区已更改"))
+                _set_status(view, "ca_fmt", _msg(u"cancelled: buffer changed", u"已取消：缓冲区已更改"))
                 return
             if new_text == src:
-                view.set_status("ca_fmt",
+                _set_status(view, "ca_fmt",
                                 _msg(u"no changes in selection", u"选区无需修改"))
                 return
             delta = len(new_text) - len(src)
@@ -4063,7 +4346,7 @@ class CaFormatSelectionCommand(sublime_plugin.TextCommand):
             view.sel().clear()
             view.sel().add(sublime.Region(new_start, new_end))
             view.show_at_center(new_start)
-            view.set_status(
+            _set_status(view, 
                 "ca_fmt", _msgf(u"formatted selection with %s",
                                 u"已用 %s 格式化选区", engine_name))
         except Exception as e:
@@ -4137,7 +4420,7 @@ class CaGotoDefinitionCommand(sublime_plugin.TextCommand):
             return
         symbol = view.substr(word_region).strip()
         if not re.match(r"^[A-Za-z_]\w*$", symbol):
-            view.set_status("ca_goto",
+            _set_status(view, "ca_goto",
                             _msg(u"no valid identifier under the cursor",
                                  u"光标下没有有效的标识符"))
             return
@@ -4261,7 +4544,7 @@ class CaGotoDefinitionCommand(sublime_plugin.TextCommand):
 
         if not candidates:
             window.run_command("goto_definition")
-            view.set_status("ca_goto", _msgf(
+            _set_status(view, "ca_goto", _msgf(
                 u"definition of '%s' not found "
                 u"(local files and standard library)",
                 u"未找到“%s”的定义（本文件与标准库）", symbol))
@@ -4295,7 +4578,7 @@ class CaGotoDefinitionCommand(sublime_plugin.TextCommand):
                     window.open_file("%s:%d:%d" % (path, line, col + 1),
                                      sublime.ENCODED_POSITION)
                 except Exception:
-                    view.set_status("ca_goto",
+                    _set_status(view, "ca_goto",
                                     _msgf(u"cannot open '%s'",
                                           u"无法打开“%s”", path))
                 return
@@ -4315,7 +4598,7 @@ class CaGotoDefinitionCommand(sublime_plugin.TextCommand):
                 "std_header": _msg(u"System header", u"系统头文件"),
                 "system_header_path": _msg(u"System header", u"系统头文件")
             }.get(c[6], c[6])
-            view.set_status("ca_goto",
+            _set_status(view, "ca_goto",
                             _msgf(u"jumped to '%s' (%s)",
                                   u"已跳转到“%s”（%s）", symbol, src_label))
             return
@@ -4351,17 +4634,17 @@ class CaGotoDefinitionCommand(sublime_plugin.TextCommand):
 def _clangd_client_for(view, status_key):
     """取得已就绪的 clangd 客户端；不可用时在状态栏说明原因。"""
     if not _clangd_enabled():
-        view.set_status(status_key,
+        _set_status(view, status_key,
                         _msg(u"clangd engine is disabled", u"clangd 引擎未启用"))
         return None
     if not view.file_name():
-        view.set_status(status_key, _msg(
+        _set_status(view, status_key, _msg(
             u"save the file before using clangd features",
             u"请先保存文件再使用 clangd 功能"))
         return None
     client = _get_clangd_client(view)
     if client is None or not client.is_ready():
-        view.set_status(status_key,
+        _set_status(view, status_key,
                         _msg(u"clangd is not ready", u"clangd 尚未就绪"))
         return None
     return client
@@ -4425,17 +4708,17 @@ def _on_clangd_apply_edit(params, respond):
                 window = sublime.active_window()
                 view = window.active_view() if window is not None else None
                 if view is not None:
-                    view.set_status(
+                    _set_status(view, 
                         "ca_action", u"applied clangd edit (%d file(s), "
                         u"%d edit(s))" % (changed, edits))
-            except Exception:
-                pass
+            except Exception as e:
+                _log_error('apply', e)
         except Exception as e:
             _log_error("apply clangd edit", e)
             try:
                 respond(False, "apply failed")
-            except Exception:
-                pass
+            except Exception as e:
+                _log_error('apply', e)
 
     sublime.set_timeout(apply, 0)
 
@@ -4516,13 +4799,13 @@ def _apply_edit_status(view, edit, change_count, status_key, title):
     changed, edits, error = _apply_workspace_edit(
         view, edit, change_count)
     if error:
-        view.set_status(status_key, error)
+        _set_status(view, status_key, error)
         return
     if changed == 0:
-        view.set_status(status_key,
+        _set_status(view, status_key,
                         _msgf(u"no changes from: %s", u"“%s”未产生修改", title))
         return
-    view.set_status(
+    _set_status(view, 
         status_key, _msgf(u"applied '%s' (%d file(s), %d edit(s))",
                           u"已应用“%s”（%d 个文件，%d 处修改）",
                           title, changed, edits))
@@ -4549,8 +4832,8 @@ def _location_preview(loc, cache):
         try:
             pt = target.text_point(line0, 0)
             return target.substr(target.line(pt)).strip()[:160]
-        except Exception:
-            pass
+        except Exception as e:
+            _log_error('_location_preview', e)
     if path not in cache:
         try:
             text, _ = _read_text_file(path)
@@ -4615,7 +4898,7 @@ class CaCodeActionsCommand(sublime_plugin.TextCommand):
     def run(self, edit):
         view = self.view
         if not _is_cpp(view):
-            view.set_status("ca_action",
+            _set_status(view, "ca_action",
                             _msg(u"only C/C++ files are supported", u"仅支持 C/C++ 文件"))
             return
         client = _clangd_client_for(view, "ca_action")
@@ -4627,13 +4910,13 @@ class CaCodeActionsCommand(sublime_plugin.TextCommand):
         region = selections[0]
         text = view.substr(sublime.Region(0, view.size()))
         if len(text) > _CLANGD_MAX_CHARS:
-            view.set_status("ca_action", _msg(u"file is too large for clangd", u"文件过大，无法使用 clangd"))
+            _set_status(view, "ca_action", _msg(u"file is too large for clangd", u"文件过大，无法使用 clangd"))
             return
         fname = view.file_name()
         start, end = region.begin(), region.end()
         change_count = view.change_count()
-        view.set_status("ca_action",
-                        _msg(u"loading code actions...", u"正在加载代码操作..."))
+        _status_transient(
+            view, _msg(u"loading code actions...", u"正在加载代码操作..."))
 
         def worker():
             try:
@@ -4652,14 +4935,14 @@ class CaCodeActionsCommand(sublime_plugin.TextCommand):
             if not view.is_valid():
                 return
             if view.change_count() != change_count:
-                view.set_status("ca_action", _msg(u"cancelled: buffer changed", u"已取消：缓冲区已更改"))
+                _set_status(view, "ca_action", _msg(u"cancelled: buffer changed", u"已取消：缓冲区已更改"))
                 return
             if actions is None:
-                view.set_status(
+                _set_status(view, 
                     "ca_action", u"clangd did not return code actions")
                 return
             if not actions:
-                view.set_status(
+                _set_status(view, 
                     "ca_action", _msg(u"no code actions at this position",
                                       u"此位置没有可用的代码操作"))
                 return
@@ -4685,7 +4968,7 @@ class CaCodeActionsCommand(sublime_plugin.TextCommand):
 
     def _execute(self, view, action, change_count, client):
         if action.get("disabled"):
-            view.set_status(
+            _set_status(view, 
                 "ca_action", u"unavailable: " + action["disabled"])
             return
         title = (action.get("title") or u"code action").splitlines()[0]
@@ -4698,8 +4981,8 @@ class CaCodeActionsCommand(sublime_plugin.TextCommand):
         if command:
             self._run_command(view, command, change_count, title, client)
             return
-        view.set_status("ca_action",
-                        _msg(u"resolving code action...", u"正在解析代码操作..."))
+        _status_transient(
+            view, _msg(u"resolving code action...", u"正在解析代码操作..."))
         raw = action.get("action") or {}
 
         def worker():
@@ -4719,10 +5002,10 @@ class CaCodeActionsCommand(sublime_plugin.TextCommand):
             if not view.is_valid():
                 return
             if view.change_count() != change_count:
-                view.set_status("ca_action", _msg(u"cancelled: buffer changed", u"已取消：缓冲区已更改"))
+                _set_status(view, "ca_action", _msg(u"cancelled: buffer changed", u"已取消：缓冲区已更改"))
                 return
             if not resolved:
-                view.set_status(
+                _set_status(view, 
                     "ca_action", u"clangd could not resolve this action")
                 return
             edit = resolved.get("edit")
@@ -4735,7 +5018,7 @@ class CaCodeActionsCommand(sublime_plugin.TextCommand):
                 self._run_command(
                     view, command, change_count, title, client)
                 return
-            view.set_status("ca_action",
+            _set_status(view, "ca_action",
                             _msg(u"this action returned no edits",
                                  u"此操作未返回任何修改"))
         except Exception as e:
@@ -4744,7 +5027,7 @@ class CaCodeActionsCommand(sublime_plugin.TextCommand):
     @staticmethod
     def _run_command(view, command, change_count, title, client):
         if not isinstance(command, dict):
-            view.set_status("ca_action",
+            _set_status(view, "ca_action",
                             _msg(u"unsupported code action command",
                                  u"不支持的代码操作命令"))
             return
@@ -4756,14 +5039,14 @@ class CaCodeActionsCommand(sublime_plugin.TextCommand):
                 view, edit, change_count, "ca_action", title)
             return
         if not name or client is None:
-            view.set_status(
+            _set_status(view, 
                 "ca_action", _msgf(u"unsupported clangd command: %s",
                                    u"不支持的 clangd 命令：%s", name))
             return
         # clangd.applyTweak 等命令通过 workspace/executeCommand 执行，
         # 编辑由服务端反向请求 workspace/applyEdit 送回。
-        view.set_status("ca_action",
-                        _msgf(u"running %s...", u"正在执行 %s...", name))
+        _status_transient(
+            view, _msgf(u"running %s...", u"正在执行 %s...", name))
 
         def worker():
             try:
@@ -4784,16 +5067,31 @@ class CaCodeActionsCommand(sublime_plugin.TextCommand):
             if not view.is_valid():
                 return
             if error:
-                view.set_status(
+                _set_status(view, 
                     "ca_action", u"clangd command failed: %s" % error)
             elif result:
-                view.set_status(
+                _set_status(view, 
                     "ca_action", u"clangd command applied: %s" % title)
             else:
-                view.set_status(
+                _set_status(view, 
                     "ca_action", u"clangd command finished: %s" % title)
         except Exception as e:
             _log_error("code action command finished", e)
+
+
+def _require_clangd_point(view, status_key):
+    """clangd 命令前置检查：取 client -> 取 sel -> 取 point。
+
+    返回 (client, point)；任一环节缺失返回 (None, None) 或 (client, None)。
+    调用方在无 point 时直接 return（与原先 3 处逐行内联检查等价）。
+    """
+    client = _clangd_client_for(view, status_key)
+    if client is None:
+        return None, None
+    selections = view.sel()
+    if not selections:
+        return client, None
+    return client, selections[0].begin()
 
 
 class CaRenameCommand(sublime_plugin.TextCommand):
@@ -4802,19 +5100,15 @@ class CaRenameCommand(sublime_plugin.TextCommand):
     def run(self, edit):
         view = self.view
         if not _is_cpp(view):
-            view.set_status("ca_rename",
+            _set_status(view, "ca_rename",
                             _msg(u"only C/C++ files are supported", u"仅支持 C/C++ 文件"))
             return
-        client = _clangd_client_for(view, "ca_rename")
-        if client is None:
+        client, point = _require_clangd_point(view, "ca_rename")
+        if client is None or point is None:
             return
-        selections = view.sel()
-        if not selections:
-            return
-        point = selections[0].begin()
         word = view.substr(view.word(point)).strip()
         if not re.match(r"^[A-Za-z_]\w*$", word):
-            view.set_status(
+            _set_status(view, 
                 "ca_rename", u"place the cursor on an identifier")
             return
         window = view.window()
@@ -4827,11 +5121,11 @@ class CaRenameCommand(sublime_plugin.TextCommand):
             if not new_name or new_name == word:
                 return
             if not re.match(r"^[A-Za-z_]\w*$", new_name):
-                view.set_status(
+                _set_status(view, 
                     "ca_rename", u"invalid C++ identifier: %s" % new_name)
                 return
             if view.change_count() != change_count:
-                view.set_status(
+                _set_status(view, 
                     "ca_rename", u"buffer changed; try rename again")
                 return
             self._start(view, client, point, word, new_name, change_count)
@@ -4844,9 +5138,9 @@ class CaRenameCommand(sublime_plugin.TextCommand):
         fname = view.file_name()
         text = view.substr(sublime.Region(0, view.size()))
         if len(text) > _CLANGD_MAX_CHARS:
-            view.set_status("ca_rename", _msg(u"file is too large for clangd", u"文件过大，无法使用 clangd"))
+            _set_status(view, "ca_rename", _msg(u"file is too large for clangd", u"文件过大，无法使用 clangd"))
             return
-        view.set_status("ca_rename", _msg(u"renaming...", u"正在重命名..."))
+        _status_transient(view, _msg(u"renaming...", u"正在重命名..."))
 
         def worker():
             try:
@@ -4867,15 +5161,15 @@ class CaRenameCommand(sublime_plugin.TextCommand):
             if not view.is_valid():
                 return
             if view.change_count() != change_count:
-                view.set_status("ca_rename", _msg(u"cancelled: buffer changed", u"已取消：缓冲区已更改"))
+                _set_status(view, "ca_rename", _msg(u"cancelled: buffer changed", u"已取消：缓冲区已更改"))
                 return
             if error:
-                view.set_status(
+                _set_status(view, 
                     "ca_rename", _msgf(u"rename failed: %s", u"重命名失败：%s",
                                        error))
                 return
             if not edit:
-                view.set_status("ca_rename",
+                _set_status(view, "ca_rename",
                                 _msg(u"clangd returned no edits",
                                      u"clangd 未返回任何修改"))
                 return
@@ -4885,9 +5179,9 @@ class CaRenameCommand(sublime_plugin.TextCommand):
             changed, edits, err = _apply_workspace_edit(
                 view, edit, change_count)
             if err:
-                view.set_status("ca_rename", err)
+                _set_status(view, "ca_rename", err)
                 return
-            view.set_status(
+            _set_status(view, 
                 "ca_rename", _msgf(u"renamed '%s' to '%s' (%d file(s), %d edit(s))",
                                    u"已将“%s”重命名为“%s”（%d 个文件，%d 处修改）",
                                    old_name, new_name, changed, edits))
@@ -4901,23 +5195,19 @@ class CaFindReferencesCommand(sublime_plugin.TextCommand):
     def run(self, edit):
         view = self.view
         if not _is_cpp(view):
-            view.set_status("ca_refs",
+            _set_status(view, "ca_refs",
                             _msg(u"only C/C++ files are supported", u"仅支持 C/C++ 文件"))
             return
-        client = _clangd_client_for(view, "ca_refs")
-        if client is None:
+        client, point = _require_clangd_point(view, "ca_refs")
+        if client is None or point is None:
             return
-        selections = view.sel()
-        if not selections:
-            return
-        point = selections[0].begin()
         text = view.substr(sublime.Region(0, view.size()))
         if len(text) > _CLANGD_MAX_CHARS:
-            view.set_status("ca_refs", _msg(u"file is too large for clangd", u"文件过大，无法使用 clangd"))
+            _set_status(view, "ca_refs", _msg(u"file is too large for clangd", u"文件过大，无法使用 clangd"))
             return
         fname = view.file_name()
         change_count = view.change_count()
-        view.set_status("ca_refs", _msg(u"finding references...", u"正在查找引用..."))
+        _status_transient(view, _msg(u"finding references...", u"正在查找引用..."))
 
         def worker():
             try:
@@ -4937,10 +5227,10 @@ class CaFindReferencesCommand(sublime_plugin.TextCommand):
             if not view.is_valid():
                 return
             if view.change_count() != change_count:
-                view.set_status("ca_refs", _msg(u"cancelled: buffer changed", u"已取消：缓冲区已更改"))
+                _set_status(view, "ca_refs", _msg(u"cancelled: buffer changed", u"已取消：缓冲区已更改"))
                 return
             if refs is None:
-                view.set_status(
+                _set_status(view, 
                     "ca_refs", _msg(u"clangd did not return references",
                                     u"clangd 未返回引用"))
                 return
@@ -4955,7 +5245,7 @@ class CaFindReferencesCommand(sublime_plugin.TextCommand):
                 seen.add(key)
                 unique.append(loc)
             if not unique:
-                view.set_status("ca_refs",
+                _set_status(view, "ca_refs",
                                 _msg(u"no references found", u"未找到引用"))
                 return
             # 按文件分组：先按路径排序，再在每项前面标 [该文件第 n 个/共 m 个]，
@@ -4998,7 +5288,7 @@ class CaFindReferencesCommand(sublime_plugin.TextCommand):
                     items, on_done, sublime.MONOSPACE_FONT)
             suffix = u"" if len(unique) <= len(shown) else \
                 _msgf(u" (showing first %d)", u"（仅显示前 %d 条）", len(shown))
-            view.set_status(
+            _set_status(view, 
                 "ca_refs", _msgf(u"%d reference(s)%s", u"共 %d 处引用%s",
                                  len(unique), suffix))
         except Exception as e:
@@ -5160,7 +5450,7 @@ class CaInstallTemplatePackCommand(sublime_plugin.WindowCommand):
 
             def finished(ok, message):
                 if ok:
-                    sublime.status_message("[CppAssistant] " + message)
+                    _notify("[CppAssistant] " + message)
                 else:
                     sublime.error_message(message)
 
@@ -5215,7 +5505,7 @@ class CaManageTemplatesCommand(sublime_plugin.WindowCommand):
             })
 
         if not entries:
-            sublime.status_message("No template packs available")
+            _notify("No template packs available")
             return
 
         items = []
@@ -5237,7 +5527,7 @@ class CaManageTemplatesCommand(sublime_plugin.WindowCommand):
 
                 def installed(ok, message):
                     if ok:
-                        sublime.status_message("[CppAssistant] " + message)
+                        _notify("[CppAssistant] " + message)
                         self.run()
                     else:
                         sublime.error_message(message)
@@ -5254,7 +5544,7 @@ class CaManageTemplatesCommand(sublime_plugin.WindowCommand):
                     _log_error("disable template pack", e)
                     sublime.error_message("Failed to disable pack: %s" % e)
                     return
-                sublime.status_message("Template pack disabled: %s"
+                _notify("Template pack disabled: %s"
                                        % entry["name"])
             else:
                 try:
@@ -5264,7 +5554,7 @@ class CaManageTemplatesCommand(sublime_plugin.WindowCommand):
                     _log_error("enable template pack", e)
                     sublime.error_message("Failed to enable pack: %s" % e)
                     return
-                sublime.status_message("Template pack enabled: %s"
+                _notify("Template pack enabled: %s"
                                        % entry["name"])
             _snippet_cache_reload()
             self.run()  # Refresh status list
@@ -5326,7 +5616,7 @@ def _open_folder(path):
                          stderr=subprocess.DEVNULL)
     except Exception as e:
         _log_error("open folder", e)
-        sublime.status_message("Could not open folder: %s" % path)
+        _notify("Could not open folder: %s" % path)
 
 
 class CaCreateUserSnippetCommand(sublime_plugin.TextCommand):
@@ -5336,7 +5626,7 @@ class CaCreateUserSnippetCommand(sublime_plugin.TextCommand):
         view = self.view
         sel = view.sel()
         if not sel or sel[0].empty():
-            sublime.status_message("Select code to create snippet")
+            _notify("Select code to create snippet")
             return
         snippet_content = view.substr(sel[0])
         window = view.window()
@@ -5370,7 +5660,7 @@ class CaCreateUserSnippetCommand(sublime_plugin.TextCommand):
                     return
             _write_user_snippet(trigger, content, desc)
             _snippet_cache_reload()
-            sublime.status_message("User snippet created: %s" % trigger)
+            _notify("User snippet created: %s" % trigger)
         except Exception as e:
             _log_error("create user snippet", e)
             sublime.error_message("Failed to create snippet: %s" % e)
@@ -5447,7 +5737,7 @@ class CaImportSnippetsCommand(sublime_plugin.WindowCommand):
             message = "Imported %d snippets" % count
             if skipped:
                 message += " (%d skipped)" % skipped
-            sublime.status_message(message)
+            _notify(message)
         except Exception as e:
             _log_error("import snippets", e)
             sublime.error_message("Failed to import snippets: %s" % e)
@@ -5467,7 +5757,7 @@ class CaFixFullwidthPunctuationCommand(sublime_plugin.TextCommand):
     def run(self, edit):
         view = self.view
         if not _is_cpp(view):
-            sublime.status_message(
+            _notify(
                 "CppAssistant: full-width fix only works in C/C++ buffers")
             return
         selections = view.sel()
@@ -5478,7 +5768,7 @@ class CaFixFullwidthPunctuationCommand(sublime_plugin.TextCommand):
         text = view.substr(sublime.Region(start, end))
         fixes = ca_fixes.find_fullwidth(text)
         if not fixes:
-            sublime.status_message(
+            _notify(
                 "CppAssistant: no full-width punctuation in code")
             return
         message = (u"Replace %d full-width character(s) with half-width?\n\n"
@@ -5488,7 +5778,7 @@ class CaFixFullwidthPunctuationCommand(sublime_plugin.TextCommand):
         for fix in reversed(fixes):
             point = start + fix.offset
             view.replace(edit, sublime.Region(point, point + 1), fix.new)
-        sublime.status_message(
+        _notify(
             "[CppAssistant] replaced %d full-width character(s)" % len(fixes))
 
 
@@ -5526,7 +5816,7 @@ class CaBrowseTemplatesCommand(sublime_plugin.WindowCommand):
     def run(self):
         entries = _all_cpp_snippets()
         if not entries:
-            sublime.status_message(
+            _notify(
                 "CppAssistant: no snippets installed - run "
                 "'Install Template Pack' first")
             return
@@ -5537,12 +5827,12 @@ class CaBrowseTemplatesCommand(sublime_plugin.WindowCommand):
             if idx < 0:
                 return
             if view is None or not view.is_valid():
-                sublime.status_message("CppAssistant: no active view")
+                _notify("CppAssistant: no active view")
                 return
             entry = entries[idx]
             view.run_command("insert_snippet",
                              {"contents": entry.get("insert") or u""})
-            sublime.status_message("[CppAssistant] inserted %s"
+            _notify("[CppAssistant] inserted %s"
                                    % (entry.get("trigger") or u"snippet"))
 
         self.window.show_quick_panel(items, on_done, sublime.MONOSPACE_FONT)
@@ -5580,8 +5870,8 @@ def _snippet_files():
                 path = os.path.join(pack_root, name)
                 if os.path.isdir(path):
                     roots.append((name, path))
-        except OSError:
-            pass
+        except OSError as e:
+            _log_error("template pack roots", e)
     out = []
     for origin, directory in roots:
         try:
@@ -5614,7 +5904,7 @@ class CaManageUserSnippetsCommand(sublime_plugin.WindowCommand):
     def run(self):
         entries = _snippet_files()
         if not entries:
-            sublime.status_message("CppAssistant: no snippet files found")
+            _notify("CppAssistant: no snippet files found")
             return
         items = []
         for entry in entries:
@@ -5682,7 +5972,7 @@ class CaManageUserSnippetsCommand(sublime_plugin.WindowCommand):
                 if not same_file:
                     os.remove(entry["path"])
                 _snippet_cache_reload()
-                sublime.status_message("Snippet renamed: %s -> %s"
+                _notify("Snippet renamed: %s -> %s"
                                        % (entry["trigger"], trigger))
             except Exception as e:
                 _log_error("rename snippet", e)
@@ -5704,7 +5994,7 @@ class CaManageUserSnippetsCommand(sublime_plugin.WindowCommand):
                 "%s-%s.sublime-snippet.off" % (base, stamp))
             shutil.move(entry["path"], target)
             _snippet_cache_reload()
-            sublime.status_message(
+            _notify(
                 "Snippet moved to %s" % os.path.dirname(target))
         except Exception as e:
             _log_error("trash snippet", e)
@@ -5735,9 +6025,9 @@ def _report_settings_problems():
     try:
         print("[CppAssistant] invalid settings:\n"
               + ca_config.report_text(problems))
-    except Exception:
-        pass
-    sublime.status_message("[CppAssistant] %s" % ca_config.summary(problems))
+    except Exception as e:
+        _log_error('_report_settings_problems', e)
+    _notify("[CppAssistant] %s" % ca_config.summary(problems))
 
 
 class CaValidateSettingsCommand(sublime_plugin.ApplicationCommand):
@@ -5746,13 +6036,13 @@ class CaValidateSettingsCommand(sublime_plugin.ApplicationCommand):
     def run(self):
         problems = _settings_problems()
         if not problems:
-            sublime.status_message("[CppAssistant] settings look valid")
+            _notify("[CppAssistant] settings look valid")
             return
         report = ca_config.report_text(problems)
         try:
             print("[CppAssistant] invalid settings:\n" + report)
-        except Exception:
-            pass
+        except Exception as e:
+            _log_error('run', e)
         window = sublime.active_window()
         if window is not None:
             try:
@@ -5762,7 +6052,7 @@ class CaValidateSettingsCommand(sublime_plugin.ApplicationCommand):
                     "show_panel", {"panel": "output.cppassistant_settings"})
             except Exception as e:
                 _log_error("settings panel", e)
-        sublime.status_message(
+        _notify(
             "[CppAssistant] %d invalid setting(s) - see the output panel"
             % len(problems))
 
@@ -5800,27 +6090,23 @@ class CaCallHierarchyCommand(sublime_plugin.TextCommand):
     def run(self, edit):
         view = self.view
         if not _is_cpp(view):
-            sublime.status_message(_msg(
+            _notify(_msg(
                 "CppAssistant: only C/C++ files are supported",
                 "CppAssistant：仅支持 C/C++ 文件"))
             return
-        client = _clangd_client_for(view, self.STATUS_KEY)
-        if client is None:
+        client, point = _require_clangd_point(view, self.STATUS_KEY)
+        if client is None or point is None:
             return
-        selections = view.sel()
-        if not selections:
-            return
-        point = selections[0].begin()
         size = view.size()
         if size > _CLANGD_MAX_CHARS:
-            view.set_status(self.STATUS_KEY,
+            _set_status(view, self.STATUS_KEY,
                             _msg(u"file is too large for clangd", u"文件过大，无法使用 clangd"))
             return
         fname = view.file_name()
         text = view.substr(sublime.Region(0, size))
         change_count = view.change_count()
-        view.set_status(self.STATUS_KEY,
-                        u"preparing %s..." % self.PREPARE_LABEL)
+        _status_transient(
+            view, u"preparing %s..." % self.PREPARE_LABEL)
 
         def worker():
             try:
@@ -5838,11 +6124,11 @@ class CaCallHierarchyCommand(sublime_plugin.TextCommand):
             if not view.is_valid():
                 return
             if view.change_count() != change_count:
-                view.set_status(self.STATUS_KEY,
+                _set_status(view, self.STATUS_KEY,
                                 _msg(u"cancelled: buffer changed", u"已取消：缓冲区已更改"))
                 return
             if not items:
-                view.set_status(self.STATUS_KEY, self.NO_SYMBOL_MESSAGE)
+                _set_status(view, self.STATUS_KEY, self.NO_SYMBOL_MESSAGE)
                 return
             item = items[0]
             label = item.get("name") or u"symbol"
@@ -5857,8 +6143,8 @@ class CaCallHierarchyCommand(sublime_plugin.TextCommand):
                     return
                 direction = self.DIRECTIONS[idx]
                 method = direction[2]
-                view.set_status(self.STATUS_KEY,
-                                u"loading %s..." % direction[0].lower())
+                _status_transient(
+                    view, u"loading %s..." % direction[0].lower())
 
                 def worker():
                     try:
@@ -5882,7 +6168,7 @@ class CaCallHierarchyCommand(sublime_plugin.TextCommand):
             if not view.is_valid():
                 return
             if view.change_count() != change_count:
-                view.set_status(self.STATUS_KEY,
+                _set_status(view, self.STATUS_KEY,
                                 _msg(u"cancelled: buffer changed", u"已取消：缓冲区已更改"))
                 return
             title = self.PREPARE_LABEL
@@ -5913,7 +6199,7 @@ class CaCallHierarchyCommand(sublime_plugin.TextCommand):
                 items.append([u"%s %s" % (name, detail),
                               u"%s:%d" % (where, line)])
             if not items:
-                view.set_status(self.STATUS_KEY, u"no %s" % title)
+                _set_status(view, self.STATUS_KEY, u"no %s" % title)
                 return
 
             def on_done(idx):
@@ -5923,7 +6209,7 @@ class CaCallHierarchyCommand(sublime_plugin.TextCommand):
             window = view.window()
             if window is not None:
                 window.show_quick_panel(items, on_done)
-            view.set_status(self.STATUS_KEY, u"%d %s" % (len(items), title))
+            _set_status(view, self.STATUS_KEY, u"%d %s" % (len(items), title))
         except Exception as e:
             _log_error(self.PREPARE_LABEL + " results", e)
 

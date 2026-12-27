@@ -1,0 +1,28 @@
+CppAssistant 2.5.0
+
+- A unified diagnostic design system: every region now lives in its own
+  `region.cppassistant.*` scope namespace. Instant (provisional) findings are
+  visually distinct from compiler-confirmed ones and no longer draw gutter
+  icons. Stale results get their own `.stale` scopes.
+- One status bar entry: all status text uses a single `cppassistant` key with
+  consistent `|` separators and automatic clearing of transient messages
+  (formatting / rename / references), so nothing gets stuck on screen.
+- Consistent text: popups, inline phantoms, the diagnostics panel and Copy
+  Diagnostic all share one formatter and one stylesheet. Phantom HTML no
+  longer repeats element IDs and its colors always have fallbacks.
+- Settings single source of truth: `clangd_completion_wait_ms` default fixed
+  to 40 everywhere (was 0 in settings file vs 40 in code/docs).
+  `diagnostics_gutter_marker` is now declared in the settings file.
+  All setting defaults are validated against one schema.
+- Faster typing: incremental parsing resumes from interval checkpoints
+  (incremental completion ~2.7x faster), comment lookup uses bisect, and
+  completing never touches the disk or starts clangd on the UI thread.
+- clangd resilience: stderr is captured (ring buffer) for diagnosis, clangd
+  restarts automatically with exponential backoff, didClose is reference
+  counted, cancelled and timed-out requests are cancelled on the server, and
+  clangd / compiler diagnostics no longer overwrite each other. Dead or stale
+  clangd results are marked stale instead of looking clean.
+- Internal architecture: shared plugin state lives in one `State` object,
+  plugin unload clears it and stops background callbacks.
+
+See CHANGELOG.md for details.

@@ -94,5 +94,56 @@ class SettingsValidationTests(unittest.TestCase):
         self.assertEqual(ca_config.summary([]), u"")
 
 
+class SchemaDriftTests(unittest.TestCase):
+    """设置单一事实来源：SCHEMA 与 CppAssistant.sublime-settings 不得漂移。"""
+
+    @staticmethod
+    def _declared():
+        import io
+        import json
+        import re
+        path = os.path.join(ROOT, "CppAssistant.sublime-settings")
+        with io.open(path, encoding="utf-8") as handle:
+            text = handle.read()
+        # The shipped settings file only uses full-line // comments.
+        text = re.sub(r"(?m)^\s*//.*$", "", text)
+        return json.loads(text)
+
+    def test_no_default_drift_between_code_and_settings(self):
+        from cppassistant import ca_settings_schema
+        declared = self._declared()
+        for key, meta in ca_settings_schema.SCHEMA.items():
+            if meta.get("legacy"):
+                continue
+            self.assertIn(key, declared, u"%s 未在 settings 文件声明" % key)
+            self.assertEqual(declared[key], meta["default"],
+                             u"%s 默认值漂移" % key)
+
+    def test_legacy_keys_are_not_declared_in_settings(self):
+        from cppassistant import ca_settings_schema
+        declared = self._declared()
+        for key, meta in ca_settings_schema.SCHEMA.items():
+            if meta.get("legacy"):
+                self.assertNotIn(key, declared, key)
+
+    def test_default_lookup(self):
+        from cppassistant import ca_settings_schema
+        self.assertIsNone(ca_settings_schema.default("no_such_key"))
+        self.assertEqual(
+            ca_settings_schema.default("clangd_completion_wait_ms"), 40)
+        self.assertEqual(ca_settings_schema.default("lint_debounce"), 0.5)
+        self.assertEqual(
+            ca_settings_schema.default("diagnostics_gutter_marker"), "auto")
+
+    def test_schema_validate_has_same_signature_as_ca_config(self):
+        from cppassistant import ca_settings_schema
+        for data in ({}, {"lint_engine": "gcc"}, {"cxx_standard": "c++2x"}):
+            self.assertEqual(ca_settings_schema.validate(data),
+                             ca_config.validate(data))
+        problems = ca_settings_schema.validate([])
+        self.assertEqual(len(problems), 1)
+        self.assertEqual(problems[0]["key"], "(root)")
+
+
 if __name__ == "__main__":
     unittest.main()

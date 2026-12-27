@@ -930,7 +930,11 @@ class AliasMapCacheTests(unittest.TestCase):
             reset()
             t3 = t1 + u"W x;\n"
             a3 = eng.analyze(t3, cache_key=7, version=3)
-            self.assertEqual(resumes, [1])
+            # WP3: the append-only edit above now also resumes from parse 1's
+            # tail checkpoint (prefix-verified), so both edits resume.  The
+            # correctness assertions below are the real guard: no symbol
+            # from the other revision may leak into the resumed parse.
+            self.assertEqual(resumes, [1, 1])
             self.assertGreaterEqual(counter["builds"], 1)
             self.assertIn((u"x", u"W"), self._variables(a3))
             self.assertNotIn((u"b", u"W"), self._variables(a3))
@@ -1177,6 +1181,115 @@ class LegacyFallbackGateTests(unittest.TestCase):
             cf._legacy_engine = orig
         self.assertEqual(len(calls), 1)
 
+class HotPathReuseTests(unittest.TestCase):
+    """WP3: prefix reuse on the keystroke path must be observationally
+    identical to a fresh full pass."""
+
+    def _full(self, text):
+        return ca_fast.FastEngine().analyze(text)
+
+    def _inc(self, text, edited, key="hot"):
+        eng = ca_fast.FastEngine()
+        eng.analyze(text, cache_key=key, version=1)
+        return eng.analyze(edited, cache_key=key, version=2)
+
+    def _assert_same(self, a_inc, a_full, text):
+        self.assertEqual(
+            [(t.kind, text[t.start:t.end]) for t in a_inc.tokens],
+            [(t.kind, text[t.start:t.end]) for t in a_full.tokens])
+        self.assertEqual(
+            [(d.line, d.col, d.code, d.en) for d in a_inc.diags],
+            [(d.line, d.col, d.code, d.en) for d in a_full.diags])
+        self.assertEqual(
+            sorted((s.name, s.kind, s.type) for s in a_inc.symbols),
+            sorted((s.name, s.kind, s.type) for s in a_full.symbols))
+        self.assertEqual(
+            sorted((n, m.body, dead) for (n, m, dead) in a_inc.macro_events),
+            sorted((n, m.body, dead) for (n, m, dead) in a_full.macro_events))
+        self.assertEqual(sorted(a_inc.type_scopes), sorted(a_full.type_scopes))
+        self.assertEqual(sorted(a_inc.includes), sorted(a_full.includes))
+        self.assertEqual(a_inc.using_std, a_full.using_std)
+
+    def test_append_edit_matches_full(self):
+        text = (u"#include <vector>\n"
+                u"struct P { int x; };\n"
+                u"int f(int a) { return a; }\n")
+        edited = text + u"int g(int b) { return b + 1; }\n"
+        a_inc = self._inc(text, edited)
+        self.assertTrue(a_inc.incremental)
+        self._assert_same(a_inc, self._full(edited), edited)
+
+    def test_middle_edit_matches_full(self):
+        text = (u"#define N 4\n"
+                u"int a[N];\n"
+                u"void f() { a[N] = 1; }\n"
+                u"int tail = 2;\n")
+        edited = text.replace(u"int a[N];", u"int a[8];")
+        a_inc = self._inc(text, edited)
+        self._assert_same(a_inc, self._full(edited), edited)
+
+    def test_new_bracket_imbalance_after_prefix_reuse_matches_full(self):
+        text = u"void f() { int a = (1 + 2); }\nint z = 3;\n"
+        edited = u"void f() { int a = (1 + 2)); }\nint z = 3;\n"
+        a_inc = self._inc(text, edited)
+        self._assert_same(a_inc, self._full(edited), edited)
+
+    def test_bracket_scan_resume_matches_full_scan(self):
+        text = (u"int a = f(g(1), h[2]);\n"
+                u"struct S { int m; };\n"
+                u"void q() { S s; s.m = (a[0]); }\n")
+        eng = ca_fast.FastEngine()
+        a = eng.analyze(text)
+        full_diags, full_match = ca_fast._bracket_scan(text, a.tokens)
+        boundary = len(a.tokens) // 2
+        state = ca_fast._bracket_scan_state(text, a.tokens, boundary)
+        diags, match = ca_fast._bracket_scan_resume(
+            text, a.tokens, boundary, state)
+        self.assertEqual([(d.offset, d.code) for d in diags],
+                         [(d.offset, d.code) for d in full_diags])
+        self.assertEqual(match, full_match)
+
+    def test_in_comment_matches_linear_scan(self):
+        text = (u"int a; // one\n"
+                u"/* two\n three */\n"
+                u"int b;\n"
+                u"// four\n"
+                u"int c;\n")
+        a = ca_fast.FastEngine().analyze(text)
+        for off in range(len(text) + 1):
+            expected = any(s <= off < e for (s, e) in a.comment_ranges)
+            self.assertEqual(a.in_comment(off), expected,
+                             "offset %d" % off)
+
+    def test_legacy_fallback_not_reused_across_revisions(self):
+        import cppassistant.ca_fast as cf
+        orig = cf._legacy_engine
+        calls = []
+
+        class _Stub(object):
+            def analyze(self, text, offset, cache_key=None,
+                        cache_version=None, clangd_style=True):
+                calls.append(cache_version)
+                return [{"trigger": "rev%d" % cache_version,
+                         "insert": "x", "annotation": "", "kind": "f",
+                         "detail": "", "detail_en": ""}]
+
+        cf._legacy_engine = lambda: _Stub()
+        try:
+            eng = ca_fast.FastEngine()
+            text1 = u"void f(){ mystery_t m; m. }\n"
+            text2 = u"void f(){ mystery_t m; m. }\nint extra;\n"
+            items1 = eng.complete(text1, text1.index("m.") + 2,
+                                  cache_key=77, version=1)
+            items2 = eng.complete(text2, text2.index("m.") + 2,
+                                  cache_key=77, version=2)
+        finally:
+            cf._legacy_engine = orig
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(any(d["trigger"] == "rev1" for d in items1))
+        self.assertTrue(any(d["trigger"] == "rev2" for d in items2))
+
 
 if __name__ == "__main__":
     unittest.main()
+

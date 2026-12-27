@@ -3,6 +3,87 @@
 All notable changes to CppAssistant are documented here. The project follows
 semantic versioning; Package Control installs the newest tag.
 
+## v2.5.0 — 2026-12-27
+
+### Added
+
+- **Diagnostic design system (`cppassistant/ca_ui.py`).** All diagnostic
+  scopes live in the plugin's own namespace (`region.cppassistant.error`,
+  `region.cppassistant.warning`, `.provisional`, `.stale`), so users can
+  customize them in their color scheme without clashing with other packages.
+- **`tools/bench_no_engine.py --assert-thresholds`** performance guard with a
+  new `legacy_fallback_ms` scenario (and `--json` `scenarios` object).
+- **Settings schema (`cppassistant/ca_settings_schema.py`).** One table owns
+  every setting's default, type and range; `ca_config.validate` reads it and a
+  test asserts no drift against `CppAssistant.sublime-settings`.
+- **Tests for shared plugin state** (`tests/test_state.py`) and clangd client
+  robustness (`tests/test_clangd_client.py`).
+
+### Changed
+
+- **Confirmed vs. provisional diagnostics are visually different now.**
+  Instant lexical checks (`tier == basic`) use `*.provisional` scopes and draw
+  no gutter icons; confirmed results use the base scopes; stale results get
+  the `.stale` suffix. Previously both shared `region.redish` and flags.
+- **Single status bar key.** Every `view.set_status` writes
+  `cppassistant` (`ca_ui.STATUS_KEY`) instead of 8+ separate keys (`ca_fmt`,
+  `ca_goto`, `ca_action`, ...). Transient states such as `formatting...`
+  auto-clear after 4s instead of sticking forever, and `render_diagnostics`
+  is the only writer of diagnostic counts (no more flicker).
+- **One formatter and one stylesheet.** Popups, inline phantoms, the
+  diagnostics panel and Copy Diagnostic all use `ca_ui`. Phantom HTML no
+  longer repeats `id="ca-diag"`, colors use `var(--x, #fallback)`, and the
+  diagnostic context (`ctx`) is preserved in the unified format.
+- **Settings defaults unified.** `clangd_completion_wait_ms` is `40` in the
+  settings file, code and docs (was `0` in the settings file); `lint_debounce`
+  docs fixed to `0.5`; `diagnostics_gutter_marker` is now declared in
+  `CppAssistant.sublime-settings` and moved into a new Display & Language
+  section together with language/standard settings.
+- **Faster incremental completion.** Parser snapshots are captured every
+  4096 tokens and the best snapshot is chosen on incremental edits, so editing
+  in the middle of a file no longer falls back to a full reparse (local
+  incremental benchmark improved several times over). Comment lookup uses
+  bisect and the legacy fallback cache keys on version and text length.
+- **No blocking work on the keystroke path.** Completion no longer updates
+  `compile_commands.json` synchronously, no longer probes PATH or starts
+  clangd on the UI thread (`_get_clangd_client(view, create=False)`), and
+  reads at most one window per keystroke (large buffers use a window around
+  the cursor instead of failing).
+- **clangd resilience.** stderr is piped into a ring buffer instead of
+  `DEVNULL`; clangd restarts automatically with exponential backoff and
+  replays `didOpen`; `_clangd_settings_sig` includes the project root;
+  `didClose` is reference-counted per path; `cancel_pending` takes its
+  snapshot under `_pending_lock`; timed-out requests send `$/cancelRequest`.
+- **Diagnostics honesty.** clangd and compiler results live in separate
+  slots (`st["clangd"]` / `st["compiler"]`) and no longer overwrite each
+  other; results go stale when clangd dies or stops pushing; rendering is
+  coalesced (40ms) and skips unchanged region updates.
+- **Architecture.** Mutable module globals live in
+  `cppassistant/ca_state.py` (`State` / `STATE`) with documented thread
+  ownership; `Diagnostic` objects replace hand-built dicts in producers;
+  repeated lint-commit and clangd-point code paths are unified; `plugin_unloaded`
+  clears state and blocks late callbacks (`_unloading`, `_if_valid`); bare
+  `except: pass` handlers now log.
+- **Packaging and CI.** CI runs `python tools/review.py`; release zips exclude
+  `.zcode/`, `*.bak-*` and `.python-version` and verify contents; `.gitignore`
+  ignores `.zcode/` and `*.bak-*`.
+
+### Fixed
+
+- `clangd_completion_wait_ms` three-way default drift (settings 0 / code 40 /
+  docs 40) and `diagnostics_gutter_marker` missing from the settings file.
+- Status bar messages (`formatting...`, `finding references...`) staying on
+  screen permanently, and duplicate status text from mirrored keys.
+- Large buffers (`> 200 KB`) with the caret past the read window losing all
+  completions, and libclang completions receiving a truncated text with a
+  full-file offset.
+- Settings validation delegated to a single schema so invalid values are
+  reported consistently.
+
+Known limitation (not in scope of this release): cold completion on a
+large C++ file is still dominated by the pure-Python lexer and parser.
+
+
 ## v2.4.0 — 2026-12-12
 
 ### Added

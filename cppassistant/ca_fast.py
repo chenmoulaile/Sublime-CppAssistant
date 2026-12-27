@@ -151,7 +151,8 @@ class Analysis(object):
         "comment_ranges", "line_starts", "line_states", "lex_ms", "parse_ms",
         "total_ms", "completion_cache", "text_len", "incremental",
         "reused_tokens", "auto_types", "parser_checkpoint", "macros",
-        "macro_events", "basic_problems", "array_bounds",
+        "macro_events", "basic_problems", "array_bounds", "tok_text",
+        "comment_starts", "bracket_state", "parser_checkpoints",
     )
 
     def __init__(self):
@@ -193,6 +194,16 @@ class Analysis(object):
         self.macro_events = []
         # Prefix parser snapshot used to resume parsing after a small edit.
         self.parser_checkpoint = None
+        # Token spellings in token order (same alignment as ``tokens``).
+        # An incremental edit keeps the prefix, so the resumed parser can
+        # slice this list instead of re-slicing every token from the text.
+        self.tok_text = []
+        # Cached sorted start offsets of ``comment_ranges`` (see in_comment).
+        self.comment_starts = None
+        # Resumable bracket-scan snapshot: (token_index, state dict).
+        self.bracket_state = None
+        # Parser snapshots at coarse token boundaries (see _build).
+        self.parser_checkpoints = []
 
     def scope_at(self, offset):
         """Innermost scope containing ``offset`` (best effort)."""
@@ -218,10 +229,23 @@ class Analysis(object):
         return self.tokens[idx]
 
     def in_comment(self, offset):
-        for (a, b) in self.comment_ranges:
-            if a <= offset < b:
-                return True
-        return False
+        """True when ``offset`` lies inside a comment range.
+
+        Comment ranges are produced by a forward lexer, so they are sorted
+        by start and never overlap: a bisect over the cached start offsets
+        replaces the linear sweep that ran on every keystroke.
+        """
+        ranges = self.comment_ranges
+        if not ranges:
+            return False
+        starts = self.comment_starts
+        if starts is None or len(starts) != len(ranges):
+            starts = [r[0] for r in ranges]
+            self.comment_starts = starts
+        i = bisect.bisect_right(starts, offset) - 1
+        if i < 0:
+            return False
+        return offset < ranges[i][1]
 
 
 # ---------------------------------------------------------------------------
@@ -706,21 +730,41 @@ def _lex(text, offset, line, col, state, states, comment_ranges=None):
 # Bracket diagnostics (operates on the final token list)
 # ---------------------------------------------------------------------------
 
-def _bracket_scan(text, tokens):
-    """One pass over the tokens: bracket diagnostics + matched-pair map.
+_BRACKET_PAIRS = {")": "(", "]": "[", "}": "{"}
+_BRACKET_CLOSER_NAME = {")": "')'", "]": "']'", "}": "'}'"}
+_BRACKET_OPENER_NAME = {"(": "')'", "[": "']'", "{": "'}'"}
 
-    The parser needs ``match`` for subscripts/argument lists while the
-    diagnostic tier needs the imbalance report; computing both in a single
-    loop avoids a second full scan per keystroke.
+
+def _new_bracket_state():
+    return {"stack": [], "mstack": [], "match": {}, "diags": [],
+            "recorded": None}
+
+
+def _bracket_scan_loop(text, tokens, start, end, state, record_at=None):
+    """Scan ``tokens[start:end]``, mutating ``state`` in place.
+
+    ``record_at`` optionally snapshots the scan state just before token
+    ``record_at`` is consumed, so a later revision of the same buffer can
+    resume from there instead of re-scanning the kept prefix.
     """
-    diags = []
-    stack = []
-    match = {}
-    mstack = []
-    pairs = {")": "(", "]": "[", "}": "{"}
-    closer_name = {")": "')'", "]": "']'", "}": "'}'"}
-    opener_name = {"(": "')'", "[": "']'", "{": "'}'"}
-    for idx, tok in enumerate(tokens):
+    stack = state["stack"]
+    mstack = state["mstack"]
+    match = state["match"]
+    diags = state["diags"]
+    pairs = _BRACKET_PAIRS
+    closer_name = _BRACKET_CLOSER_NAME
+    opener_name = _BRACKET_OPENER_NAME
+    recorded = None
+    if record_at is not None and record_at <= start:
+        recorded = {"index": start, "stack": list(stack),
+                    "mstack": list(mstack), "match": dict(match),
+                    "diags": list(diags)}
+    for idx in range(start, end):
+        if idx == record_at:
+            recorded = {"index": idx, "stack": list(stack),
+                        "mstack": list(mstack), "match": dict(match),
+                        "diags": list(diags)}
+        tok = tokens[idx]
         if tok.kind != "op":
             continue
         # Only the first character decides whether this is a bracket; most
@@ -761,12 +805,52 @@ def _bracket_scan(text, tokens):
                       % closer_name[s],
                       u"多余的右括号 %s（没有与之匹配的左括号）"
                       % closer_name[s], "extra-bracket")
-    for oc, ot in stack:
+    if record_at is not None and recorded is None:
+        recorded = {"index": end, "stack": list(stack),
+                    "mstack": list(mstack), "match": dict(match),
+                    "diags": list(diags)}
+    state["recorded"] = recorded
+
+
+def _bracket_scan_tail(state):
+    """Report every opener still on the stack (end of the token stream)."""
+    opener_name = _BRACKET_OPENER_NAME
+    diags = state["diags"]
+    for oc, ot in state["stack"]:
         _diag(diags, ot.start, ot.line, ot.col, "error",
               u"Unclosed bracket: missing matching %s" % opener_name[oc],
               u"括号未闭合：缺少对应的 %s" % opener_name[oc],
               "unclosed-bracket")
-    return diags, match
+
+
+def _bracket_scan(text, tokens):
+    """One pass over the tokens: bracket diagnostics + matched-pair map.
+
+    The parser needs ``match`` for subscripts/argument lists while the
+    diagnostic tier needs the imbalance report; computing both in a single
+    loop avoids a second full scan per keystroke.
+    """
+    state = _new_bracket_state()
+    _bracket_scan_loop(text, tokens, 0, len(tokens), state)
+    _bracket_scan_tail(state)
+    return state["diags"], state["match"]
+
+
+def _bracket_scan_state(text, tokens, index):
+    """Replay the scan up to ``index`` and return a resumable state."""
+    state = _new_bracket_state()
+    _bracket_scan_loop(text, tokens, 0, index, state)
+    return state
+
+
+def _bracket_scan_resume(text, tokens, index, state):
+    """Finish a scan that was interrupted at ``index`` with ``state``."""
+    resumed = {"stack": list(state["stack"]), "mstack": list(state["mstack"]),
+               "match": dict(state["match"]), "diags": list(state["diags"]),
+               "recorded": None}
+    _bracket_scan_loop(text, tokens, index, len(tokens), resumed)
+    _bracket_scan_tail(resumed)
+    return resumed["diags"], resumed["match"]
 
 
 def _bracket_diags(text, tokens):
@@ -1242,6 +1326,7 @@ class _Parser(object):
         self._type_ctx_stack = []
         self._pending_type = None
         self.checkpoint = None
+        self.checkpoints = []
         if match is None:
             self._compute_matches()
 
@@ -1411,23 +1496,31 @@ class _Parser(object):
 
     # -- main build --------------------------------------------------------
 
-    def build(self, capture_at=None):
+    def build(self, capture_at=None, capture_every=0):
         """Parse the whole token stream.
 
         ``capture_at`` optionally records a *deep-copied* snapshot of the
         parser state just before token ``capture_at`` is consumed.  The
         snapshot lets a later, slightly edited buffer resume parsing from
         that token instead of rebuilding the entire symbol table.
+
+        ``capture_every`` additionally records a snapshot at every N-th
+        token, so an edit anywhere in the buffer has a snapshot at or
+        before it to resume from (a single tail snapshot is useless once
+        the edit shifts the offsets of every later token).
         """
         self.checkpoint = None
-        return self._build(0, [self.global_scope], 0, 0, capture_at)
+        self.checkpoints = []
+        return self._build(0, [self.global_scope], 0, 0, capture_at,
+                           capture_every)
 
     def build_from(self, start, stack, stmt_start, paren_depth,
-                   capture_at=None):
+                   capture_at=None, capture_every=0):
         """Continue parsing at ``start`` from a captured prefix state."""
         self.checkpoint = None
+        self.checkpoints = []
         return self._build(start, list(stack), stmt_start, paren_depth,
-                           capture_at)
+                           capture_at, capture_every)
 
     def _capture(self, index, stack, stmt_start, paren_depth):
         """Snapshot the state after consuming tokens ``0 .. index - 1``.
@@ -1508,18 +1601,29 @@ class _Parser(object):
                               self._pending_type[1])
                              if self._pending_type is not None else None),
         }
+        self.checkpoints.append(self.checkpoint)
 
     @classmethod
-    def from_checkpoint(cls, text, tokens, line_starts, cp, match=None):
-        """Create a parser initialised from a captured prefix snapshot."""
+    def from_checkpoint(cls, text, tokens, line_starts, cp, match=None,
+                         tok_text=None):
+        """Create a parser initialised from a captured prefix snapshot.
+
+        ``tok_text`` optionally supplies the token spellings in ``tokens``
+        order.  The caller reuses the previous revision's prefix spellings,
+        which are byte-identical, instead of re-slicing every token.
+        """
         p = cls.__new__(cls)
         p.text = text
         p.tokens = tokens
         p.n = len(tokens)
         p.line_starts = line_starts
-        p._tok_text = [text[t.start:t.end] for t in tokens]
+        if tok_text is not None and len(tok_text) == len(tokens):
+            p._tok_text = tok_text
+        else:
+            p._tok_text = [text[t.start:t.end] for t in tokens]
         p.match = match if match is not None else {}
         p.checkpoint = None
+        p.checkpoints = []
         p.array_decl_brackets = cp["array_decl_brackets"]
         prefix_scope = cp["token_scope"]
         p.token_scope = list(prefix_scope) + [None] * (p.n - len(prefix_scope))
@@ -1550,10 +1654,28 @@ class _Parser(object):
             p._compute_matches()
         return p, cp["stack"], cp["stmt_start"], cp["paren_depth"], cp["index"]
 
-    def _build(self, i, stack, stmt_start, paren_depth, capture_at=None):
+    def _build(self, i, stack, stmt_start, paren_depth, capture_at=None,
+               capture_every=0):
+        # Snapshot indices, in ascending order.  ``i`` only ever advances by
+        # one, so an exact-index comparison keeps the old semantics.
+        targets = []
+        if capture_at is not None:
+            targets.append(capture_at)
+        if capture_every:
+            k = ((i // capture_every) + 1) * capture_every
+            while k < self.n:
+                if k != capture_at:
+                    targets.append(k)
+                k += capture_every
+        targets = sorted(set(t for t in targets if t >= i))
+        ti = 0
+        captured_target = False
         while i < self.n:
-            if capture_at is not None and i == capture_at:
+            if ti < len(targets) and i == targets[ti]:
                 self._capture(i, stack, stmt_start, paren_depth)
+                if capture_at is not None and i == capture_at:
+                    captured_target = True
+                ti += 1
             tok = self.tokens[i]
             s = self.text[tok.start:tok.end]
             scope = stack[-1]
@@ -1665,6 +1787,11 @@ class _Parser(object):
             _diag(self.diags, 0, line, 0, "warning",
                   u"Unterminated #if block: missing #endif",
                   u"#if 块未闭合：缺少 #endif", "unterminated-if")
+        if capture_at is not None and not captured_target:
+            # ``capture_at`` was never reached (it lies before the resume
+            # point or past the end of the stream): snapshot the state
+            # after the whole stream was consumed.
+            self._capture(self.n, stack, stmt_start, paren_depth)
 
     # -- braces and headers ------------------------------------------------
 
@@ -3001,6 +3128,12 @@ _TEXT_CACHE_LIMIT = 2
 # same-word query returns the previous pool instead of re-scanning the
 # whole buffer on the UI thread.
 _LEGACY_FALLBACK_THROTTLE_MS = 400.0
+# Coarse parser-snapshot interval (in tokens).  A snapshot costs ~0.6ms on a
+# 50KB buffer, so a handful of them is cheaper than re-parsing the tail that
+# an edit invalidated.  Every edit inside the buffer shifts the offsets of
+# all later tokens, which makes a single tail snapshot unusable; a snapshot
+# at or before the edit boundary is what a resume needs.
+_CHECKPOINT_EVERY = 4096
 
 
 def _macro_interval_active(events, name, offset):
@@ -3143,9 +3276,18 @@ class FastEngine(object):
         tokens, lex_diags, comments = _lex(
             text, 0, 0, 0, _NORMAL_STATE, states, comments)
         t1 = time.perf_counter()
-        bracket, bracket_match = _bracket_scan(text, tokens)
+        scan_state = _new_bracket_state()
+        _bracket_scan_loop(text, tokens, 0, len(tokens), scan_state,
+                           record_at=len(tokens))
+        _bracket_scan_tail(scan_state)
+        bracket = scan_state["diags"]
+        bracket_match = scan_state["match"]
         parser = _Parser(text, tokens, starts, match=bracket_match)
-        parser.build(capture_at=capture_at)
+        # Capture a snapshot at the end of the stream: the next keystroke
+        # can then resume from the tail instead of re-parsing the buffer
+        # (verified against the new token stream before it is trusted).
+        parser.build(capture_at=len(tokens),
+                     capture_every=_CHECKPOINT_EVERY)
         t2 = time.perf_counter()
         a = Analysis()
         a.text = text
@@ -3174,6 +3316,9 @@ class FastEngine(object):
         a.macro_events = parser.macro_events
         a.token_scope = parser.token_scope
         a.parser_checkpoint = parser.checkpoint
+        a.parser_checkpoints = parser.checkpoints
+        a.tok_text = parser._tok_text
+        a.bracket_state = (len(tokens), scan_state["recorded"])
         a.lex_ms = (t1 - t0) * 1000.0
         a.parse_ms = (t2 - t1) * 1000.0
         a.total_ms = (t2 - t0) * 1000.0
@@ -3183,16 +3328,30 @@ class FastEngine(object):
 
     def _incremental(self, old, text, key, version):
         t0 = time.perf_counter()
-        new_starts = _line_starts(text)
-        old_starts = old.line_starts
-        old_lines = len(old_starts)
-        new_lines = len(new_starts)
+        old_line_starts = old.line_starts
 
         # Fast first-difference line search: a character-level common
         # prefix (C-level slice comparisons) bounds the line index, then the
         # exact line comparison runs at most a couple of times.  The old
         # line-by-line loop cost ~40ms on a 400KB buffer.
         common = _common_prefix_len(old.text, text)
+        # Line starts of every line that lies entirely inside the unchanged
+        # prefix are byte-identical, so they are sliced from the previous
+        # revision instead of re-scanning the whole buffer for newlines.
+        keep_lines = bisect.bisect_right(old_line_starts, common) - 1
+        if keep_lines < 0:
+            keep_lines = 0
+        if keep_lines + 1 <= len(old_line_starts):
+            new_starts = old_line_starts[:keep_lines + 1]
+        else:
+            new_starts = [0]
+        i = text.find("\n", new_starts[-1])
+        while i != -1:
+            new_starts.append(i + 1)
+            i = text.find("\n", i + 1)
+        old_starts = old_line_starts
+        old_lines = len(old_starts)
+        new_lines = len(new_starts)
         first = bisect.bisect_right(old_starts, common) - 1
         if first < 0:
             first = 0
@@ -3233,7 +3392,15 @@ class FastEngine(object):
             # Defensive fallback: a multi-line construct could not be rewound.
             return self._full(text, key, version)
 
-        kept_tokens = [t for t in old.tokens if t.end <= rewind_offset]
+        # Tokens entirely before the boundary are kept verbatim.  Their
+        # starts are sorted, so the boundary index comes from a bisect
+        # plus a trim of the (at most one) token straddling it, instead
+        # of a Python-level filter over every token of the buffer.
+        kept_count = bisect.bisect_left(old.token_starts, rewind_offset)
+        while kept_count > 0 and \
+                old.tokens[kept_count - 1].end > rewind_offset:
+            kept_count -= 1
+        kept_tokens = old.tokens[:kept_count]
         kept_lex = [d for d in old.lex_diags if d.offset < rewind_offset]
         kept_comments = [r for r in old.comment_ranges
                          if r[1] <= rewind_offset]
@@ -3247,32 +3414,90 @@ class FastEngine(object):
         tokens = kept_tokens + new_tokens
         lex_diags = kept_lex + new_diags
         comments = kept_comments + new_comments
-        kept_count = len(kept_tokens)
-        bracket, bracket_match = _bracket_scan(text, tokens)
+        # Token spellings: the prefix spellings of the previous revision
+        # are byte-identical, so only the newly lexed tail is sliced.
+        old_tok_text = getattr(old, "tok_text", None)
+        if old_tok_text is not None and len(old_tok_text) >= kept_count:
+            tok_text = old_tok_text[:kept_count] + \
+                [text[t.start:t.end] for t in new_tokens]
+        else:
+            tok_text = [text[t.start:t.end] for t in tokens]
+        # Token start offsets, sliced from the previous revision for the
+        # kept prefix (same reason as the spellings above).
+        old_token_starts = old.token_starts
+        if len(old_token_starts) >= kept_count:
+            token_starts = old_token_starts[:kept_count] + \
+                [t.start for t in new_tokens]
+        else:
+            token_starts = [t.start for t in tokens]
 
-        # Resume the parser from the previous analysis' prefix snapshot when
-        # it lies at or before the edit boundary: every token between the
-        # snapshot and the boundary is byte-identical prefix text, so
-        # re-parsing them is cheap and still correct.  Consecutive keystrokes
-        # at one cursor almost always resume from the exact boundary.  A
-        # snapshot is always captured at the boundary so the next keystroke
-        # can resume again.
-        cp = getattr(old, "parser_checkpoint", None)
-        if cp is not None and not cp.get("used") and \
-                cp["index"] <= kept_count:
+        # Bracket scan: resume from the previous revision's snapshot when it
+        # lies at or before the edit boundary, and record a fresh snapshot
+        # at the boundary so the next keystroke can resume again.
+        saved = getattr(old, "bracket_state", None)
+        scan_state = None
+        scan_from = 0
+        if saved is not None and saved[0] <= kept_count:
+            prev = saved[1]
+            scan_state = {"stack": list(prev["stack"]),
+                          "mstack": list(prev["mstack"]),
+                          "match": dict(prev["match"]),
+                          "diags": list(prev["diags"]),
+                          "recorded": None}
+            scan_from = saved[0]
+        else:
+            scan_state = _new_bracket_state()
+        _bracket_scan_loop(text, tokens, scan_from, len(tokens), scan_state,
+                           record_at=kept_count)
+        _bracket_scan_tail(scan_state)
+        bracket = scan_state["diags"]
+        bracket_match = scan_state["match"]
+        new_bracket_state = (kept_count, scan_state["recorded"])
+
+        # Resume the parser from the best previous snapshot.  A snapshot is
+        # only valid for tokens it already consumed, so it is accepted when
+        # it lies at or before the edit boundary (every later token may have
+        # shifted), or -- for a tail snapshot -- when the new token stream is
+        # byte-identical up to the snapshot index (the "typing at the end of
+        # the buffer" case, verified with two C-level list comparisons).
+        candidates = list(getattr(old, "parser_checkpoints", None) or ())
+        single = getattr(old, "parser_checkpoint", None)
+        if single is not None and single not in candidates:
+            candidates.append(single)
+        resume_cp = None
+        best = -1
+        for cp in candidates:
+            if cp is None or cp.get("used"):
+                continue
+            idx = cp["index"]
+            if idx <= kept_count:
+                if idx > best:
+                    best = idx
+                    resume_cp = cp
+            elif idx <= len(tokens) and \
+                    old_token_starts[:idx] == token_starts[:idx] and \
+                    getattr(old, "tok_text", None) is not None and \
+                    old.tok_text[:idx] == tok_text[:idx]:
+                if idx > best:
+                    best = idx
+                    resume_cp = cp
+        if resume_cp is not None:
             # A checkpoint is a one-shot snapshot: resuming mutates the
             # open scopes it hands to the parser, so a second consumer
             # (e.g. the completion and instant-check paths sharing one
             # Analysis) must fall back to a full parse instead.
-            cp["used"] = True
+            resume_cp["used"] = True
             parser, stack, stmt_start, paren_depth, resume_at = \
-                _Parser.from_checkpoint(text, tokens, new_starts, cp,
-                                        match=bracket_match)
+                _Parser.from_checkpoint(text, tokens, new_starts, resume_cp,
+                                        match=bracket_match,
+                                        tok_text=tok_text)
             parser.build_from(resume_at, stack, stmt_start, paren_depth,
-                              capture_at=kept_count)
+                              capture_at=kept_count,
+                              capture_every=_CHECKPOINT_EVERY)
         else:
             parser = _Parser(text, tokens, new_starts, match=bracket_match)
-            parser.build(capture_at=kept_count)
+            parser.build(capture_at=kept_count,
+                         capture_every=_CHECKPOINT_EVERY)
         t1 = time.perf_counter()
 
         a = Analysis()
@@ -3281,19 +3506,22 @@ class FastEngine(object):
         a.version = version
         a.text_len = len(text)
         a.tokens = tokens
-        # The kept prefix is byte-identical to the previous revision, so its
-        # offsets can be sliced from the old list instead of being rebuilt
-        # from every token object (~1ms -> ~0.08ms on a 12k-token buffer).
-        old_starts = old.token_starts
-        if len(old_starts) >= kept_count:
-            a.token_starts = old_starts[:kept_count] + \
-                [t.start for t in new_tokens]
-        else:
-            a.token_starts = [t.start for t in tokens]
+        a.token_starts = token_starts
         a.line_starts = new_starts
         a.line_states = states
         a.comment_ranges = comments
         a.lex_diags = lex_diags
+        a.bracket_state = new_bracket_state
+        # Snapshots strictly before the resume point are still valid for
+        # this revision (their tokens are unchanged) and are carried
+        # forward, so a later edit further up the buffer can resume from
+        # them without a full parse.
+        carried = [cp for cp in candidates
+                   if cp is not None and not cp.get("used")
+                   and cp["index"] < (resume_at if resume_cp is not None
+                                      else kept_count)]
+        a.parser_checkpoints = carried + list(parser.checkpoints)
+        a.parser_checkpoint = parser.checkpoint
         # Array bounds checking: recheck only the statement containing the
         # edit onwards; earlier subscripts cannot be affected by later text.
         base_index = _statement_start_index(tokens, text, kept_count)
@@ -3316,6 +3544,7 @@ class FastEngine(object):
         a.macro_events = parser.macro_events
         a.token_scope = parser.token_scope
         a.parser_checkpoint = parser.checkpoint
+        a.tok_text = parser._tok_text
         a.incremental = True
         a.reused_tokens = len(kept_tokens)
         a.lex_ms = (t1 - t0) * 1000.0
@@ -3466,7 +3695,15 @@ class FastEngine(object):
         # prefix matching in the legacy engine is monotone the same way).
         st = self._legacy_fallback
         now = time.perf_counter() * 1000.0
-        if cache_key is not None and st.get("key") == cache_key:
+        text_len = len(text)
+        # The cached pool may only be reused for the *same revision*: a
+        # keystroke that changed the buffer (new version / new length)
+        # can add or remove declarations, and serving the previous pool
+        # would return candidates that no longer exist.  The throttle
+        # window alone is not a validity condition.
+        if cache_key is not None and st.get("key") == cache_key and \
+                st.get("version") == version and \
+                st.get("text_len") == text_len:
             last_prefix = st.get("prefix") or ""
             if (prefix == last_prefix or
                     (prefix and prefix.startswith(last_prefix))) and \
@@ -3482,6 +3719,8 @@ class FastEngine(object):
             st["key"] = cache_key
             st["prefix"] = prefix
             st["at"] = now
+            st["version"] = version
+            st["text_len"] = len(text)
             st["items"] = items
         return items
 

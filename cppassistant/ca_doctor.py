@@ -200,8 +200,10 @@ def _chk_commands():
     # 能查到就给结论，查不到就退回到"类已定义"这一层）。
     registry_names = _registered_command_names()
     if registry_names is None:
-        return ("OK", u"%d 个关键命令类已定义（运行时注册表此环境不可查）"
-                      % len(required))
+        # 拿不到运行时注册表时不能报 OK：这正是「命令灰显」最关键的判据，
+        # 报 INFO 如实说明「只验证了类存在、未验证已注册」。
+        return ("INFO", u"%d 个关键命令类已定义；运行时注册表此环境不可查，未验证是否已注册"
+                        % len(required))
     not_registered = [cmd for cmd in required.values()
                       if cmd not in registry_names]
     if not not_registered:
@@ -448,6 +450,18 @@ def _strip_trailing_commas(text):
 # 报告生成
 # --------------------------------------------------------------------------
 
+_FIX_HINTS = {
+    "FAIL": u"把本报告贴到 issue 里；上方详情给出了失败的具体原因。",
+    "WARN": u"通常是环境缺项（未安装或不在 PATH）；如不影响当前用法可忽略。",
+}
+_HINT_BY_NAME = {
+    u"clangd 引擎": u"安装 clangd 并加入 PATH，或在设置里填 clangd_binary 的完整路径；不需要语义引擎时保持 completion_engine=builtin。",
+    u"编译器": u"安装 g++ / clang++ 并加入 PATH，或在设置里填 compiler_path；也可用 lint_engine=clangd。",
+    u"菜单汉化覆盖包": u"运行命令 CppAssistant: Toggle Menu Language 或切换一次 display_language，触发菜单覆盖包重建。",
+    u"Package Control 忽略/禁用": u"在 Preferences.sublime-settings 的 ignored_packages 与 Package Control 的 auto_upgrade_ignore 中移除 CppAssistant，否则命令会被禁用/灰显。",
+    u"命令可用性": u"确认 Preferences.sublime-settings 的 ignored_packages 不含 CppAssistant，并重启 Sublime。",
+}
+
 _STATUS_ORDER = {"FAIL": 0, "WARN": 1, "OK": 2, "INFO": 3}
 _STATUS_TAG = {"FAIL": u"[失败]", "WARN": u"[警告]",
                "OK": u"[正常]", "INFO": u"[信息]"}
@@ -479,6 +493,12 @@ def collect():
         text = detail if isinstance(detail, str) else u"%s" % (detail,)
         for dl in text.splitlines():
             lines.append(u"    %s" % dl)
+        hint = _FIX_HINTS.get(status, u"") if status in ("FAIL", "WARN") else u""
+        specific = _HINT_BY_NAME.get(name)
+        if status in ("FAIL", "WARN") and specific:
+            lines.append(u"    建议：%s" % specific)
+        elif hint:
+            lines.append(u"    建议：%s" % hint)
         lines.append(u"")
     lines.append(u"--------------------------------")
     return u"\n".join(lines)

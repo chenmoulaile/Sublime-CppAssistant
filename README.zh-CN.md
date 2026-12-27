@@ -18,13 +18,16 @@
 
 ---
 
-## 🆕 2.3.9 更新要点
+## 🆕 2.5.0 更新要点
 
 | 变化 | 为什么重要 |
 |------|-----------|
-| **环境自检（Doctor）** | 命令面板运行 `CppAssistant: Environment Self-Check (Doctor)`，约 10 项独立检查（模块加载方式、命令注册、菜单覆盖包、clangd、编译器、Python 3.14 陷阱、Package Control 状态），输出纯文本报告，安装出问题能自述原因 |
-| **clangd 写入移出调用线程** | JSON-RPC 帧进入专用写线程队列；stdin 管道阻塞不再冻结 UI 或饿死读线程。管道死亡时等待中的请求立刻醒来返回，不再空耗整个超时 |
-| **显式包根初始化器** | Release 压缩包内置包根 `__init__.py`，让 `CppAssistant.CppAssistant` 及其相对导入在加载期正常解析 |
+| **猜测与确认诊断一眼可分** | 即时词法猜测用 `region.cppassistant.*.provisional` 且不画行号栏图标；编译器确认级用独立 scope；过期结果带 `.stale` |
+| **状态栏只有一处，永不残留** | 全部写到同一个 `cppassistant` key，统一 `│` 分段；`formatting...` 等中间态几秒后自动消失 |
+| **弹窗 / 内联 / 面板格式统一** | 一份样式表 + 一个格式化函数；颜色有兜底值，上下文信息保留 |
+| **增量补全更快** | 区间快照让编辑后从最近检查点恢复解析（本地实测快约 3 倍）；补全不再在 UI 线程读盘或启动 clangd |
+| **clangd 更稳** | stderr 环形缓冲留存、崩溃指数退避重启、文档引用计数，clangd 与编译器诊断不再互相覆盖 |
+| **设置单一来源** | 默认值、设置文件与校验共用一份 schema：`clangd_completion_wait_ms` 统一为 40，`diagnostics_gutter_marker` 补进设置文件 |
 
 完整历史见 [CHANGELOG.md](CHANGELOG.md)。
 
@@ -136,7 +139,7 @@
 1. 安装插件（Package Control、git clone 或下载 release 里的 `.sublime-package`，
    见下文**安装**一节）。
 2. 打开 `.cpp` 文件，直接敲代码，补全立刻可用，无需任何配置。
-3. **F12** 跳转定义，**Shift+Alt+F** 格式化文档。
+3. 需要跳转或格式化时运行命令面板的 `CppAssistant: Go to Definition` / `Format Document`；按 **F12**、**Shift+Alt+F** 等快捷键需先把 `Example.sublime-keymap` 里的条目复制到用户键位（只有 `Ctrl+Shift+C` 复制诊断默认生效）。
 4. 想要编译器级结果：把 `compile_commands.json` 放在项目里，或保证 `PATH` 上有
    `g++` / `clangd`。
 
@@ -236,7 +239,7 @@ git clone https://github.com/chenmoulaile/Sublime-CppAssistant CppAssistant
 
 ## ⌨️ 快捷键
 
-`Ctrl+Shift+C`（复制诊断）随包内 `Default.sublime-keymap` 默认生效，与自己的键位冲突时在用户键位里覆盖即可；其余快捷键在 `Example.sublime-keymap` 里，需要的条目自行复制到用户键位。
+`Ctrl+Shift+C`（复制诊断）随包内 `Default.sublime-keymap` 默认生效，与自己的键位冲突时在用户键位里覆盖即可。**其余快捷键默认不生效**：它们只放在 `Example.sublime-keymap` 里（Sublime 不会自动加载名为 `Example` 的键位文件），需要的条目自行复制到用户键位。
 
 | 按键 | 命令 |
 |------|------|
@@ -293,7 +296,7 @@ git clone https://github.com/chenmoulaile/Sublime-CppAssistant CppAssistant
 | `enable_linting` | `true` | 诊断总开关 |
 | `lint_engine` | `"compiler"` | `compiler` / `clangd` / `libclang` |
 | `instant_basic_check` | `true` | 毫秒级括号/标点检查 |
-| `lint_debounce` | `0.1` | 输入空闲多少秒后开始编译器检查 |
+| `lint_debounce` | `0.5` | 输入空闲多少秒后开始编译器检查 |
 | `lint_timeout` | `12` | 编译器单次超时（秒） |
 | `enable_pch` | `true` | 构建 `bits/stdc++.h` PCH 缓存 |
 | `show_phantoms` | `false` | 每条错误下方的内联消息块。默认关闭：所有诊断始终画波浪线，消息按需显示（悬停错误处）或进诊断面板。开启后会对"已确认级"（编译器/clangd）错误额外显示内联块 |

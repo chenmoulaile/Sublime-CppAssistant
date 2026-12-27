@@ -33,6 +33,7 @@ JSON-RPC 通信，把 clangd 的真实语义补全（编译器级准确度）接
   window/workDoneProgress/create）一律回空，避免 clangd 卡住。
 """
 
+import collections
 import json
 import os
 import queue
@@ -666,7 +667,7 @@ class ClangdClient(object):
     _MAX_VERSION_COUNTERS = 4096
 
     def __init__(self, binary, args, root_dir, fallback_flags=None,
-                 on_notify=None, on_apply_edit=None):
+                 on_notify=None, on_apply_edit=None, on_exit=None):
         self.binary = binary
         self.args = list(args or [])
         self.root_dir = root_dir
@@ -675,6 +676,12 @@ class ClangdClient(object):
         # fn(params, respond)：服务端 workspace/applyEdit 请求。respond
         # 接受 (applied, reason)，由插件在 UI 线程应用编辑后调用。
         self.on_apply_edit = on_apply_edit
+        # fn(client)：读线程在进程退出时回调，宿主据此自动重启并重放 didOpen。
+        self.on_exit = on_exit
+        self._exit_fired = False
+        self._stderr_lines = collections.deque(maxlen=200)
+        self._stderr_thread = None
+        self._stdout_thread = None
         self.proc = None
         self._wlock = threading.Lock()
         # Outgoing frames are written by one dedicated thread.  Callers
@@ -701,6 +708,8 @@ class ClangdClient(object):
         # 与新会话重置到 version=1 后发生版本号碰撞。
         self._doc_version_counters = {}  # uri -> 最近分配的版本（跨 close 保留）
         self._doc_texts = {}     # uri -> 最近一次同步的全文
+        # uri -> 已同步该文件的活动视图引用数（close_document 归零才 didClose）
+        self._doc_refs = {}
         # 已收到 publishDiagnostics 的 uri 集合：首次诊断到达 ≈ 该文件的
         # preamble 构建完成（大标准 + bits/stdc++.h 冷启动可达 10s+，
         # 在此之前 clangd 补全返回空，客户端应先走本地兜底）
@@ -729,12 +738,17 @@ class ClangdClient(object):
             cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             cwd=cwd,
             **_hidden_window_kwargs())
+        st = threading.Thread(target=self._stderr_loop)
+        st.daemon = True
+        self._stderr_thread = st
+        st.start()
         t = threading.Thread(target=self._reader_loop)
         t.daemon = True
         self._reader_thread = t
+        self._stdout_thread = t
         t.start()
         w = threading.Thread(target=self._writer_loop)
         w.daemon = True
@@ -877,7 +891,15 @@ class ClangdClient(object):
             self._outq.put(None)
         except Exception:
             pass
-        for thread in (self._writer_thread, self._reader_thread):
+        self._exit_fired = True  # 宿主主动关闭：不触发自动重启
+        for stream in (getattr(proc, "stderr", None) if proc else None,):
+            try:
+                if stream is not None:
+                    stream.close()
+            except Exception:
+                pass
+        for thread in (self._writer_thread, self._reader_thread,
+                       self._stderr_thread):
             if thread is None or thread is threading.current_thread():
                 continue
             try:
@@ -976,9 +998,17 @@ class ClangdClient(object):
             return None
         entry = self._send_request(method, params, cb=None)
         rid = entry["id"]
-        entry["event"].wait(timeout)
+        got = entry["event"].wait(timeout)
         resp = entry.get("resp")
-        self._pending.pop(rid, None)
+        if not got:
+            # 超时：通知服务端取消，并清理本轮 entry，避免 _pending 泄漏。
+            if self._pending.pop(rid, None) is not None:
+                try:
+                    self.notify("$/cancelRequest", {"id": rid})
+                except Exception:
+                    pass
+        else:
+            self._pending.pop(rid, None)
         return resp if isinstance(resp, dict) else None
 
     def request(self, method, params, timeout=1.0):
@@ -994,17 +1024,31 @@ class ClangdClient(object):
         补全请求会随打字不断重发，需要取消上一轮；但 hover /
         signatureHelp 与补全并发在跑，一刀切取消会把它们的结果
         一起丢掉（弹窗永远出不来）。
+
+        快照在 ``_pending_lock`` 内取：读线程会在别的线程并发 pop
+        ``_pending``，无锁遍历 list(dict.keys()) 有抛 RuntimeError 的风险。
         """
-        for rid in list(self._pending.keys()):
-            entry = self._pending.get(rid)
-            if entry is None or entry.get("method") != method:
-                continue
+        with self._pending_lock:
+            rids = [rid for rid, entry in self._pending.items()
+                    if entry is not None and entry.get("method") == method]
+        for rid in rids:
             self.notify("$/cancelRequest", {"id": rid})
 
     def _reader_loop(self):
+        stdout = self.proc.stdout if self.proc is not None else None
+        t = threading.Thread(target=self._consume_stdout, args=(stdout,))
+        t.daemon = True
+        self._stdout_thread = t
+        t.start()
+        # 等 stdout 消费线程结束再上报退出，保证其已把尾部响应/通知派发完。
+        t.join()
+        self._on_exit()
+
+    def _consume_stdout(self, stdout):
+        if stdout is None:
+            return
         headers = {}
         try:
-            stdout = self.proc.stdout
             while True:
                 line = stdout.readline()
                 if not line:
@@ -1039,7 +1083,49 @@ class ClangdClient(object):
                     headers = {}
         except Exception:
             pass
-        self._on_exit()
+
+    # ---- stderr 环形缓冲 ----
+
+    def _stderr_loop(self):
+        proc = self.proc
+        stream = getattr(proc, "stderr", None) if proc is not None else None
+        if stream is None:
+            return
+        while True:
+            try:
+                line = stream.readline()
+            except Exception:
+                break
+            if not line:
+                break
+            try:
+                text = line.decode("utf-8", "replace").rstrip("\r\n")
+            except Exception:
+                text = str(line)
+            if text:
+                self._stderr_lines.append(text)
+        try:
+            stream.close()
+        except Exception:
+            pass
+
+    def _start_stderr_reader(self):
+        """为已挂上的 ``proc.stderr`` 启动后台读取线程（测试可单独调用）。"""
+        t = threading.Thread(target=self._stderr_loop)
+        t.daemon = True
+        self._stderr_thread = t
+        t.start()
+        return t
+
+    def stderr_tail(self, n=50):
+        """stderr 环形缓冲末尾最多 ``n`` 行（崩溃原因排查用）。"""
+        if n is None or n <= 0:
+            return []
+        try:
+            lines = list(self._stderr_lines)
+        except Exception:
+            return []
+        return lines[-n:]
 
     _MAX_MESSAGE_BYTES = 64 * 1024 * 1024
 
@@ -1080,6 +1166,16 @@ class ClangdClient(object):
         self._dead.set()
         self._ready.set()  # 让等待者立刻醒来并拿到 None
         self._wake_all_pending()
+        # on_exit 只回调一次；回调异常绝不能影响死状态与等待者唤醒。
+        if self._exit_fired:
+            return
+        self._exit_fired = True
+        cb = self.on_exit
+        if cb is not None:
+            try:
+                cb(self)
+            except Exception:
+                pass
 
     def _respond(self, rid, result):
         """回复服务器反向请求（workspace/configuration / applyEdit 等）。"""
@@ -1227,6 +1323,7 @@ class ClangdClient(object):
     def open_document(self, path, text):
         uri = path_to_uri(path)
         self._doc_texts[uri] = text
+        self._doc_refs[uri] = self._doc_refs.get(uri, 0) + 1
         self.notify("textDocument/didOpen", {
             "textDocument": {
                 "uri": uri,
@@ -1254,6 +1351,14 @@ class ClangdClient(object):
     def close_document(self, path):
         uri = path_to_uri(path)
         with self._doc_lock:
+            # 同一文件可能同时开在多个视图里（分屏/同一文件的两个 tab）。
+            # 只有最后一个视图关闭时才发 didClose 并清诊断，否则关闭其一
+            # 会导致另一份诊断永久丢失。
+            refs = (self._doc_refs.get(uri) or 1) - 1
+            if refs > 0:
+                self._doc_refs[uri] = refs
+                return
+            self._doc_refs.pop(uri, None)
             self.notify("textDocument/didClose",
                         {"textDocument": {"uri": uri}})
             nu = _norm_uri(uri)

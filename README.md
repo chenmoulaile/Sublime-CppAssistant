@@ -21,13 +21,16 @@ drives clangd for you.
 
 ---
 
-## 🆕 What's new in 2.3.9
+## 🆕 What's new in 2.5.0
 
 | Change | Why it matters |
 |--------|----------------|
-| **Environment self-check (Doctor)** | `CppAssistant: Environment Self-Check (Doctor)` runs ~10 isolated checks (module load mode, command registration, menu overlay, clangd, compiler, Python 3.14 pitfalls, Package Control state) and prints a plain-text report, so a broken install explains itself |
-| **clangd writes moved off the caller's thread** | JSON-RPC frames are queued to a dedicated writer thread; a blocked stdin pipe can no longer freeze the UI or starve the reader thread. If the pipe dies, pending requests wake immediately instead of burning their full timeout |
-| **Explicit package-root initializer** | The release archive ships a package-root `__init__.py`, so `CppAssistant.CppAssistant` and its relative imports resolve cleanly during load |
+| **Provisional vs. confirmed diagnostics are distinct** | Instant lexical guesses use `region.cppassistant.*.provisional` (no gutter icons) and confirmed errors use their own scopes, with `.stale` variants when results are outdated |
+| **One status bar entry, never stuck** | Everything uses the single `cppassistant` key with consistent `│` separators, and transient messages like `formatting...` clear themselves after a few seconds |
+| **Consistent popups, phantoms and panel** | One stylesheet and one text formatter everywhere; colors have fallbacks and contexts are preserved |
+| **Faster incremental completion** | Interval parser checkpoints resume parsing after edits (~3x faster in local benchmarks); completing never touches disk or spawns clangd on the UI thread |
+| **Resilient clangd** | clangd stderr is kept for diagnostics, restarts use exponential backoff, documents are reference-counted, and clangd/compiler results no longer overwrite each other |
+| **One settings source of truth** | Defaults, settings file and validation share one schema — `clangd_completion_wait_ms` is 40 everywhere and `diagnostics_gutter_marker` is now listed |
 
 Full history: [CHANGELOG.md](CHANGELOG.md).
 
@@ -158,7 +161,7 @@ Full history: [CHANGELOG.md](CHANGELOG.md).
 1. Install the package (Package Control, git clone or the `.sublime-package`
    release asset — see **Installation** below).
 2. Open a `.cpp` file and start typing. Completion appears with no setup.
-3. Press **F12** to jump to a definition, **Shift+Alt+F** to format.
+3. Run `CppAssistant: Go to Definition` / `Format Document` from the command palette. Shortcuts like **F12** and **Shift+Alt+F** only work after you copy them from `Example.sublime-keymap` into your User keymap (only `Ctrl+Shift+C` for copying a diagnostic works out of the box).
 4. Put the file next to a `compile_commands.json` (or just a local
    `g++`/`clangd` on `PATH`) to get compiler-grade answers.
 
@@ -260,7 +263,8 @@ drop it into `Packages/` (or `Installed Packages/`), and restart Sublime Text.
 
 `Ctrl+Shift+C` (Copy Diagnostic) is bound out of the box in the shipped
 `Default.sublime-keymap`; override it in your User keymap if it conflicts
-with your own setup. The remaining bindings ship in `Example.sublime-keymap` —
+with your own setup. **The remaining bindings are not active by default**: they ship
+only in `Example.sublime-keymap` (Sublime does not load files named `Example`), so
 copy the entries you want into your User keymap.
 
 | Keys | Command |
@@ -319,7 +323,7 @@ values Sublime would otherwise ignore.
 | `enable_linting` | `true` | Diagnostics master switch |
 | `lint_engine` | `"compiler"` | `compiler`, `clangd` or `libclang` |
 | `instant_basic_check` | `true` | Millisecond bracket/punctuation check |
-| `lint_debounce` | `0.1` | Idle seconds before the compiler check |
+| `lint_debounce` | `0.5` | Idle seconds before the compiler check |
 | `lint_timeout` | `12` | Compiler timeout in seconds |
 | `enable_pch` | `true` | Build the `bits/stdc++.h` PCH cache |
 | `show_phantoms` | `false` | Inline diagnostic message blocks under each error. Off by default: every diagnostic always gets a squiggle, and messages are shown on demand (hover the error) or in the diagnostics panel. Turn on to also show inline blocks for confirmed (compiler/clangd) errors |
