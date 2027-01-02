@@ -78,6 +78,9 @@ TRANSLATIONS_ZH = {
     "LSP-clangd style (fuzzy matching)": u"LSP-clangd 风格（模糊匹配）",
     "Strict prefix (basic)": u"严格前缀（基础）",
     "Show inline error phantoms": u"显示内联错误提示",
+    "Inline Messages - Errors and Warnings": u"行末消息 - 错误和警告",
+    "Inline Messages - Errors Only": u"行末消息 - 仅错误",
+    "Inline Messages - Off": u"行末消息 - 关闭",
     "Completion engine status": u"补全引擎状态",
     "Diagnostic engine": u"诊断引擎",
     "clangd diagnostics (LSP-style)": u"clangd 诊断（LSP 风格）",
@@ -104,6 +107,12 @@ COMMAND_TRANSLATIONS_ZH = {
     u"CppAssistant: Type Hierarchy": u"CppAssistant: 类型层级",
     u"CppAssistant: Fix Full-width Punctuation": u"CppAssistant: 修复全角标点",
     u"CppAssistant: Show Diagnostics": u"CppAssistant: 显示诊断",
+    u"CppAssistant: Inline Messages - Errors and Warnings":
+        u"CppAssistant: 行末消息 - 错误和警告",
+    u"CppAssistant: Inline Messages - Errors Only":
+        u"CppAssistant: 行末消息 - 仅错误",
+    u"CppAssistant: Inline Messages - Off":
+        u"CppAssistant: 行末消息 - 关闭",
     u"CppAssistant: Copy Diagnostic": u"CppAssistant: 复制诊断",
     u"CppAssistant: Browse Templates": u"CppAssistant: 浏览模板",
     u"CppAssistant: Install Template Pack": u"CppAssistant: 安装模板包",

@@ -180,6 +180,12 @@ SCHEMA = {
         False, "bool",
         u"Show inline error phantoms below the error line.",
         u"是否在报错行下方显示内联错误幽灵。"),
+    "inline_diagnostics": _entry(
+        "all", "str",
+        u"End-of-line diagnostic message: all (errors + warnings) / "
+        u"errors (errors only) / off.",
+        u"行末诊断消息：all（错误+警告）/ errors（仅错误）/ off（关闭）。",
+        choices=("all", "errors", "off")),
     "compiler_extra_args": _entry(
         [], "list",
         u"Extra arguments passed to the compiler.",

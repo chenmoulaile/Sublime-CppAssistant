@@ -1,0 +1,18 @@
+CppAssistant 2.6.0
+
+- New: end-of-line diagnostic messages (build-output style). Errors - and
+  warnings, by default - are printed at the end of the offending line, so you
+  can see what is wrong without hovering.
+- New setting inline_diagnostics: all (default, errors + warnings), errors
+  (errors only; hides warning messages), off. Menu: Preferences > CppAssistant
+  > Diagnostics > Inline Messages; also in the command palette.
+- Squiggles on punctuation tokens now cover the whole token instead of a
+  single character (expected ';' used to underline only 1 character).
+- Moving the caret onto a line with a diagnostic now shows its message in the
+  status bar.
+- Fixed greyed-out menu on Windows/macOS: the helper subpackage was renamed
+  to cppassistant_core - the old name cppassistant/ collided case-insensitively
+  with CppAssistant.py, so Sublime loaded the subpackage instead of the
+  plugin and registered zero commands.
+
+See CHANGELOG.md for details.

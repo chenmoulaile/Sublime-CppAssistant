@@ -3,6 +3,38 @@
 All notable changes to CppAssistant are documented here. The project follows
 semantic versioning; Package Control installs the newest tag.
 
+## v2.6.0 — 2027-01-02
+
+### Added
+
+- **End-of-line diagnostics** (`inline_diagnostics`, default `all`): errors and
+  warnings are shown at the end of the offending line as inline messages
+  (Sublime build-output style, `LAYOUT_INLINE`), so the message is visible
+  without hovering. Values: `all` (errors + warnings), `errors` (hide warning
+  messages), `off`. Menu: Diagnostics > Inline Messages; command palette:
+  `CppAssistant: Inline Messages - ...`.
+- **Status bar message for the caret line**: moving the caret onto a line with
+  a diagnostic shows its first message in the status bar.
+
+### Changed
+
+- Squiggles on punctuation tokens now cover the whole non-space token instead
+  of a single character (e.g. `expected ';'` at `}` used to underline one char).
+- `CppAssistant: Doctor` now also FAILs when `CppAssistant.CppAssistant`
+  resolves to something other than `CppAssistant.py` (case-collision guard).
+- **Doctor grew from 11 to 16 checks**: clangd actually runs (`--version`),
+  `compile_commands.json` is readable, the user settings file still parses,
+  the PCH cache directory is writable, and `clang-format` is available. Each
+  FAIL/WARN now carries a fix hint.
+- **Settings docs are guarded**: `tools/gen_settings_table.py` generates the
+  settings table from `ca_settings_schema.SCHEMA`, and a test asserts every
+  schema key appears in both READMEs (4 keys were previously missing).
+
+### Fixed
+
+- Greyed-out CppAssistant menu on Windows/macOS (see v2.5.1): helper subpackage
+  renamed to `cppassistant_core/` so it no longer collides with `CppAssistant.py`.
+
 ## v2.5.1 — 2027-01-02
 
 ### Fixed

@@ -55,7 +55,7 @@ from .cppassistant_core.ca_stdlib_data import (  # noqa: E402
 
 # 插件版本（单一事实来源）。doctor 用它报告"当前实际加载的代码版本"，
 # 与 messages.json 的最高版本键、CHANGELOG 保持一致；发版时同步 bump。
-PLUGIN_VERSION = "2.5.1"
+PLUGIN_VERSION = "2.6.0"
 
 
 def _hidden_window_startupinfo():
@@ -378,6 +378,9 @@ def _update_status_hint(view):
                                    u"参数 %d/%d：%s",
                                    info.arg_index + 1, info.arg_count,
                                    info.param))
+        dmsg = _caret_line_diag_text(view)
+        if dmsg:
+            parts.append(dmsg)
         text = u" · ".join([p for p in parts if p])
         if text:
             _set_status(view, _STATUS_KEY, text)
@@ -3094,6 +3097,50 @@ def _diag_note_for_text(d, note, view):
     return nd
 
 
+def _inline_diagnostics_mode():
+    """行末内联诊断模式：all（错误+警告，默认）/ errors（仅错误）/ off。"""
+    mode = str(_s("inline_diagnostics", "all") or "all").strip().lower()
+    if mode not in ("all", "errors", "off"):
+        return "all"
+    return mode
+
+
+def _inline_message_text(msgs, limit=120, max_items=3):
+    """把同一行的多条诊断消息拼成一段行末文本（每条截断到 limit）。"""
+    out = []
+    for t in msgs[:max_items]:
+        t = u"%s" % (t,)
+        if len(t) > limit:
+            t = t[:limit - 3] + u"..."
+        out.append(t)
+    return u"  \u00b7  ".join(out)
+
+
+def _caret_line_diag_text(view):
+    """光标所在行的第一条诊断消息（状态栏用，免去悬停）。没有则返回 None。"""
+    try:
+        sel = view.sel()
+        if not sel:
+            return None
+        row = view.rowcol(sel[0].begin())[0]
+        for d in (_diag_items.get(view.id()) or []):
+            try:
+                if max(int(d.get("line") or 0) - 1, 0) != row:
+                    continue
+            except Exception:
+                continue
+            text = ca_engine.format_message(d.get("msg"), d.get("zh"),
+                                            _display_language())
+            if len(text) > 80:
+                text = text[:77] + u"..."
+            is_err = d.get("sev_en") in ("error", "fatal error")
+            icon = u"\u2716" if is_err else u"\u26a0"
+            return u"%s %s" % (icon, text)
+    except Exception:
+        return None
+    return None
+
+
 def render_diagnostics(view_id):
     """合并两级检查结果，按精确诊断身份去重后渲染。"""
     view = _view_by_id(view_id)
@@ -3172,6 +3219,8 @@ def render_diagnostics(view_id):
     stale = _diagnostics_stale(st, view_id)
     compiler_stale = bool(st.get("compiler_stale")) or stale
     show_ph = bool(_s("show_phantoms", False))
+    inline_mode = _inline_diagnostics_mode()
+    inline_line_msgs = {}
     # gutter 图标（参考 LSP-clangd）：优先用 LSP 的 PNG 图标
     # （Packages/LSP/icons/error.png | warning.png，已装 LSP 时），否则退回
     # ST 内置 icon 名（dot/circle/bookmark，单色）。只给"已确认级"画图标；
@@ -3200,7 +3249,13 @@ def render_diagnostics(view_id):
         # push_back / my_var 这类带下划线的标识符被完整画上波浪线。
         # （旧实现用 [^\W_]+ 排除了下划线，push_back 只画到 push 就停了。）
         m = re.match(r"\w+", tail)
-        end = pt + (m.end() if m else 1)
+        if m:
+            end = pt + m.end()
+        else:
+            # 标点/括号处报错（如 expected ';'）：覆盖整段非空白 token；
+            # 旧实现只画 1 个字符，波浪线太小几乎悬不准。
+            m2 = re.match(r"\S+", tail)
+            end = pt + (m2.end() if m2 else 1)
         if end > max_pt:
             end = max_pt
         region = sublime.Region(pt, end)
@@ -3228,11 +3283,34 @@ def render_diagnostics(view_id):
                 region,
                 ca_ui.phantom_html("error" if is_err else "warning", text),
                 sublime.LAYOUT_BELOW))
+        # 行末内联消息（Sublime 构建输出风格）：错误总显示，警告按模式决定。
+        if inline_mode != "off" and (is_err or inline_mode == "all"):
+            inline_line_msgs.setdefault(ln, []).append((is_err, text))
         # 面板输出（与剪贴板 / popup 共用 ca_ui.format_diag）
         panel_lines.append(ca_ui.format_diag(_diag_for_text(d, view), lang))
         for note in (d.get("notes") or []):
             panel_lines.append(u"    note " + ca_ui.format_note(
                 _diag_note_for_text(d, note, view), lang))
+
+    # ---- 行末内联消息 phantom（LAYOUT_INLINE，Sublime 构建输出风格） ----
+    inline_phantoms = []
+    if inline_line_msgs:
+        layout_inline = getattr(sublime, "LAYOUT_INLINE", 1)
+        for ln_i in sorted(inline_line_msgs.keys())[:80]:
+            entries = inline_line_msgs[ln_i]
+            msgs = [e[1] for e in entries]
+            any_err = any(e[0] for e in entries)
+            try:
+                line_pt = view.text_point(ln_i, 0)
+                end_pt = view.line(line_pt).b
+            except Exception:
+                continue
+            inline_phantoms.append(sublime.Phantom(
+                sublime.Region(end_pt, end_pt),
+                ca_ui.inline_phantom_html(
+                    "error" if any_err else "warning",
+                    _inline_message_text(msgs)),
+                layout_inline))
 
     flags = (sublime.DRAW_SQUIGGLY_UNDERLINE | sublime.DRAW_NO_FILL |
              sublime.DRAW_NO_OUTLINE)
@@ -3271,15 +3349,15 @@ def render_diagnostics(view_id):
                    warn_icon_regions if warn_icon else [],
                    warn_scope, warn_icon, icon_flags)
 
+    all_phantoms = list(phantoms) + list(inline_phantoms)
     ps = _phantom_sets.get(view.id())
-    if ps is None or not show_ph:
-        if ps is not None:
-            ps.update([])
-    if show_ph:
-        if ps is None:
+    if ps is None:
+        if all_phantoms:
             ps = sublime.PhantomSet(view, "ca")
             _phantom_sets[view.id()] = ps
-        ps.update(phantoms)
+            ps.update(all_phantoms)
+    else:
+        ps.update(all_phantoms)
 
     # ---- 状态栏：诊断计数的唯一写入者（ca_ui.status_segments）----
     cstatus = st.get("compiler_status")
@@ -4049,6 +4127,22 @@ class CaShowEngineStatusCommand(sublime_plugin.TextCommand):
         print("[CppAssistant] engine status")
         print(msg)
         sublime.message_dialog(msg)
+
+
+class CaSetInlineDiagnosticsCommand(sublime_plugin.ApplicationCommand):
+    """行末内联诊断消息（Sublime 构建输出风格）：all / errors / off。"""
+
+    def run(self, mode):
+        if mode not in ("all", "errors", "off"):
+            _notify("[CppAssistant] invalid inline diagnostics mode: %s" % mode)
+            return
+        if not _set_setting("inline_diagnostics", mode):
+            return
+        _refresh_cpp_views()
+        _notify("[CppAssistant] inline diagnostics: %s" % mode)
+
+    def is_checked(self, mode=None):
+        return _inline_diagnostics_mode() == mode
 
 
 class CaTogglePhantomsCommand(sublime_plugin.ApplicationCommand):

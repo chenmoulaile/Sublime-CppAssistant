@@ -83,6 +83,33 @@
 										"caption": "Copy Diagnostic",
 										"id": "cppassistant-copy-diagnostic",
 										"command": "ca_copy_diagnostic"
+									},
+									{
+										"caption": "Inline Messages - Errors and Warnings",
+										"id": "cppassistant-inline-all",
+										"command": "ca_set_inline_diagnostics",
+										"args": {
+											"mode": "all"
+										},
+										"checkbox": true
+									},
+									{
+										"caption": "Inline Messages - Errors Only",
+										"id": "cppassistant-inline-errors",
+										"command": "ca_set_inline_diagnostics",
+										"args": {
+											"mode": "errors"
+										},
+										"checkbox": true
+									},
+									{
+										"caption": "Inline Messages - Off",
+										"id": "cppassistant-inline-off",
+										"command": "ca_set_inline_diagnostics",
+										"args": {
+											"mode": "off"
+										},
+										"checkbox": true
 									}
 								]
 							},

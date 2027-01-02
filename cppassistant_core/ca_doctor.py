@@ -309,6 +309,122 @@ def _chk_compiler():
     return ("INFO", u"%s" % (w or u"PATH 中无 g++/clang++"))
 
 
+
+
+@check(u"clangd 可运行性")
+def _chk_clangd_run():
+    """clangd 在 PATH 上不等于能跑：真正拉起 --version 探一次。"""
+    try:
+        from . import ca_clangd
+        binary = ca_clangd.find_clangd(_read_setting("clangd_binary") or None)
+    except Exception as e:
+        return ("WARN", u"探测 clangd 出错: %s" % e)
+    if not binary:
+        return ("INFO", u"未找到 clangd，跳过")
+    try:
+        import subprocess
+        p = subprocess.Popen([binary, "--version"], stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT)
+        try:
+            out, _ = p.communicate(timeout=8)
+        except Exception:
+            p.kill()
+            p.communicate()
+            return ("WARN", u"clangd --version 超时")
+        lines = (out or b"").decode("utf-8", "replace").splitlines()
+        first = lines[0].strip() if lines else u""
+        if p.returncode == 0:
+            return ("OK", u"%s" % first)
+        return ("WARN", u"clangd --version 退出码 %d: %s"
+                        % (p.returncode, first[:120]))
+    except Exception as e:
+        return ("WARN", u"clangd 启动失败: %s" % e)
+
+
+@check(u"compile_commands.json")
+def _chk_cdb():
+    """clangd 的编译数据库是否可读（没有也能用 fallbackFlags）。"""
+    roots = []
+    wd = str(_read_setting("clangd_working_dir", "") or "")
+    if wd:
+        roots.append(wd)
+    if sublime is not None:
+        try:
+            win = sublime.active_window() if hasattr(sublime, "active_window") else None
+            view = win.active_view() if win is not None else None
+            fname = view.file_name() if view is not None else None
+            if fname:
+                roots.append(os.path.dirname(fname))
+        except Exception:
+            pass
+    try:
+        roots.append(os.getcwd())
+    except Exception:
+        pass
+    found = None
+    for root in roots:
+        p = os.path.join(root, "compile_commands.json")
+        if os.path.isfile(p):
+            found = p
+            break
+    if not found:
+        return ("INFO", u"未找到 compile_commands.json（clangd 用 fallbackFlags，属正常）")
+    try:
+        with open(found, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if not isinstance(data, list):
+            return ("WARN", u"%s 不是 JSON 数组" % found)
+        return ("OK", u"%s（%d 条）" % (found, len(data)))
+    except Exception as e:
+        return ("WARN", u"%s 解析失败: %s" % (found, e))
+
+
+@check(u"用户设置文件")
+def _chk_user_settings():
+    """用户覆盖设置文件是否仍是合法 JSON（写坏会被 Sublime 整体忽略）。"""
+    if sublime is None or not hasattr(sublime, "packages_path"):
+        return ("INFO", u"非 Sublime 环境，跳过")
+    path = os.path.join(sublime.packages_path(), "User",
+                        "CppAssistant.sublime-settings")
+    if not os.path.isfile(path):
+        return ("OK", u"无用户覆盖设置（使用默认值）")
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            raw = fh.read()
+    except Exception as e:
+        return ("WARN", u"读取失败: %s" % e)
+    data = _loads_lenient(raw)
+    if data is None:
+        return ("WARN", u"JSON 无法解析（括号/逗号错误？Sublime 会忽略整个文件）")
+    return ("OK", u"可解析（%d 项）" % len(data))
+
+
+@check(u"PCH 缓存目录")
+def _chk_pch_dir():
+    """bits/stdc++.h 预编译头缓存目录是否可写（不可写只是失去加速）。"""
+    try:
+        import tempfile
+        root = os.path.join(tempfile.gettempdir(), "CppAssistantPCH")
+        target = root if os.path.isdir(root) else tempfile.gettempdir()
+        if os.access(target, os.W_OK):
+            return ("OK", u"%s 可写" % target)
+        return ("WARN", u"%s 不可写，PCH 加速不可用" % target)
+    except Exception as e:
+        return ("WARN", u"检查失败: %s" % e)
+
+
+@check(u"clang-format")
+def _chk_clang_format():
+    """clang-format 是否可用（没有时用内置回退格式化器）。"""
+    custom = str(_read_setting("clang_format_path", "") or "")
+    if custom and not os.path.isfile(custom):
+        return ("WARN", u"clang_format_path 指定了不存在的路径: %s" % custom)
+    path = custom if (custom and os.path.isfile(custom)) else (shutil.which("clang-format") or "")
+    if path:
+        return ("OK", u"clang-format: %s" % path)
+    return ("INFO", u"未找到 clang-format（使用内置回退格式化器）")
+
+
 @check(u"Python 3.14 兼容性")
 def _chk_py314():
     """扫描已知会在 3.14 直接抛异常的用法。json.loads(content, "utf-8")
@@ -475,6 +591,11 @@ _HINT_BY_NAME = {
     u"菜单汉化覆盖包": u"运行命令 CppAssistant: Toggle Menu Language 或切换一次 display_language，触发菜单覆盖包重建。",
     u"Package Control 忽略/禁用": u"在 Preferences.sublime-settings 的 ignored_packages 与 Package Control 的 auto_upgrade_ignore 中移除 CppAssistant，否则命令会被禁用/灰显。",
     u"命令可用性": u"确认 Preferences.sublime-settings 的 ignored_packages 不含 CppAssistant，并重启 Sublime。",
+    u"clangd 可运行性": u"确认 clangd 可执行且架构匹配；可用设置 clangd_binary 指定完整路径。",
+    u"compile_commands.json": u"修正该 JSON 的语法错误，或删掉它让 clangd 改用 fallbackFlags。",
+    u"用户设置文件": u"修正 Packages/User/CppAssistant.sublime-settings 的 JSON 语法（可用 CppAssistant: Validate Settings 定位）。",
+    u"PCH 缓存目录": u"检查系统临时目录的权限或磁盘空间。",
+    u"clang-format": u"安装 clang-format 或设置 clang_format_path；不装也能用内置格式化。",
 }
 
 _STATUS_ORDER = {"FAIL": 0, "WARN": 1, "OK": 2, "INFO": 3}

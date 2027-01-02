@@ -44,6 +44,27 @@
     "command": "ca_copy_diagnostic"
   },
   {
+    "caption": "CppAssistant: Inline Messages - Errors and Warnings",
+    "command": "ca_set_inline_diagnostics",
+    "args": {
+      "mode": "all"
+    }
+  },
+  {
+    "caption": "CppAssistant: Inline Messages - Errors Only",
+    "command": "ca_set_inline_diagnostics",
+    "args": {
+      "mode": "errors"
+    }
+  },
+  {
+    "caption": "CppAssistant: Inline Messages - Off",
+    "command": "ca_set_inline_diagnostics",
+    "args": {
+      "mode": "off"
+    }
+  },
+  {
     "caption": "CppAssistant: Browse Templates",
     "command": "ca_browse_templates"
   },

@@ -821,5 +821,96 @@ class Wp4DiagnosticSlotTests(unittest.TestCase):
         self.assertEqual(self.m._CLANGD_DIAG_TIMERS, {})
 
 
+class InlineDiagnosticsTests(unittest.TestCase):
+    """行末内联诊断消息（LAYOUT_INLINE phantom，Sublime 构建输出风格）。"""
+
+    @classmethod
+    def setUpClass(cls):
+        LintPipelineTests.setUpClass()
+        cls.m = LintPipelineTests.m
+
+    @classmethod
+    def tearDownClass(cls):
+        LintPipelineTests.tearDownClass()
+
+    _diag = staticmethod(LintPipelineTests._diag)
+
+    def setUp(self):
+        LintPipelineTests.setUp(self)
+        self.m = self.__class__.m
+        self.settings = sys.modules["sublime"].load_settings(None)
+
+    def tearDown(self):
+        self.settings._data.pop("inline_diagnostics", None)
+        LintPipelineTests.tearDown(self)
+
+    def _render_capture(self, view):
+        made = []
+        updated = []
+
+        def _phantom(region, html, layout):
+            item = {"region": region, "html": html, "layout": layout}
+            made.append(item)
+            return item
+
+        class _PhantomSet(object):
+            def __init__(self, v, name):
+                pass
+
+            def update(self, items):
+                updated.extend(items)
+
+        sub = self.m.sublime
+        with mock.patch.object(self.m, "_view_by_id", return_value=view), \
+                mock.patch.object(sub, "Phantom", _phantom, create=True), \
+                mock.patch.object(sub, "PhantomSet", _PhantomSet, create=True), \
+                mock.patch.object(sub, "LAYOUT_INLINE", 1, create=True):
+            self.m._phantom_sets.pop(view.id(), None)
+            self.m.render_diagnostics(view.id())
+        return made, updated
+
+    def test_inline_shows_errors_and_warnings_by_default(self):
+        view = _FakeView("int main() {\n    int x = y;\n}\n")
+        err = self._diag(2, 5, "expected ';'")
+        warn = self._diag(2, 13, "unused variable 'x'", severity="warning")
+        self.m._lint_state[view.id()] = {"compiler": [err, warn]}
+        made, updated = self._render_capture(view)
+        htm = " ".join(i["html"] for i in made if i["layout"] == 1)
+        self.assertIn("expected &#39;;&#39;", htm)
+        self.assertIn("unused variable", htm)
+        end2 = view.line(view.text_point(1, 0)).b
+        inline_regions = [i["region"] for i in made if i["layout"] == 1]
+        self.assertTrue(any(r.begin() == end2 and r.end() == end2
+                            for r in inline_regions))
+        self.assertTrue(updated)
+
+    def test_inline_errors_only_hides_warnings(self):
+        view = _FakeView("int main() {\n    int x = y;\n}\n")
+        err = self._diag(2, 5, "expected ';'")
+        warn = self._diag(2, 13, "unused variable 'x'", severity="warning")
+        self.settings.set("inline_diagnostics", "errors")
+        self.m._lint_state[view.id()] = {"compiler": [err, warn]}
+        made, _upd = self._render_capture(view)
+        htm = " ".join(i["html"] for i in made if i["layout"] == 1)
+        self.assertIn("expected", htm)
+        self.assertNotIn("unused variable", htm)
+
+    def test_inline_off_produces_no_phantom(self):
+        view = _FakeView("int main() {\n    int x = y;\n}\n")
+        self.settings.set("inline_diagnostics", "off")
+        self.m._lint_state[view.id()] = {"compiler": [self._diag(2, 5, "boom")]}
+        made, _upd = self._render_capture(view)
+        self.assertEqual(made, [])
+
+    def test_punctuation_squiggle_covers_token_run(self):
+        view = _FakeView("int a = f(x);\n")
+        d = self._diag(1, 10, "invalid call")
+        self.m._lint_state[view.id()] = {"compiler": [d]}
+        with mock.patch.object(self.m, "_view_by_id", return_value=view):
+            self.m.render_diagnostics(view.id())
+        regs = view.regions.get("ca_errors") or []
+        self.assertTrue(regs)
+        self.assertGreater(regs[0].end() - regs[0].begin(), 1)
+
 if __name__ == "__main__":
     unittest.main()

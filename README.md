@@ -21,16 +21,15 @@ drives clangd for you.
 
 ---
 
-## 🆕 What's new in 2.5.0
+## 🆕 What's new in 2.6.0
 
 | Change | Why it matters |
 |--------|----------------|
-| **Provisional vs. confirmed diagnostics are distinct** | Instant lexical guesses use `region.cppassistant.*.provisional` (no gutter icons) and confirmed errors use their own scopes, with `.stale` variants when results are outdated |
-| **One status bar entry, never stuck** | Everything uses the single `cppassistant` key with consistent `│` separators, and transient messages like `formatting...` clear themselves after a few seconds |
-| **Consistent popups, phantoms and panel** | One stylesheet and one text formatter everywhere; colors have fallbacks and contexts are preserved |
-| **Faster incremental completion** | Interval parser checkpoints resume parsing after edits (~3x faster in local benchmarks); completing never touches disk or spawns clangd on the UI thread |
-| **Resilient clangd** | clangd stderr is kept for diagnostics, restarts use exponential backoff, documents are reference-counted, and clangd/compiler results no longer overwrite each other |
-| **One settings source of truth** | Defaults, settings file and validation share one schema — `clangd_completion_wait_ms` is 40 everywhere and `diagnostics_gutter_marker` is now listed |
+| **End-of-line diagnostics** | Errors (and warnings, by default) are printed at the end of the offending line — the same build-output style Sublime's compiler results use — so you see what's wrong without hovering |
+| **Warnings can be hidden** | `inline_diagnostics`: `all` (default), `errors` (hide warning messages), `off`. Menu: Diagnostics > Inline Messages; also in the command palette |
+| **Squiggles cover the whole token** | A diagnostic on punctuation (e.g. `expected ';'`) underlines the whole token instead of one character |
+| **Caret-line message in the status bar** | Moving the caret onto a line with a diagnostic shows its message in the status bar |
+| **Greyed-out menu fixed** | Helper subpackage renamed to `cppassistant_core/` (the old `cppassistant/` collided case-insensitively with `CppAssistant.py` on Windows/macOS) |
 
 Full history: [CHANGELOG.md](CHANGELOG.md).
 
@@ -298,11 +297,14 @@ values Sublime would otherwise ignore.
 | `enable_fast_engine` | `true` | FastEngine for same-file symbols |
 | `enable_libclang_engine` | `true` | Allow libclang at all (master switch) |
 | `libclang_path` | `""` | libclang path; empty = auto-discover |
+| `libclang_args` | `[]` | Extra arguments passed to libclang |
 | `libclang_pch` | `true` | Build `bits/stdc++.h` PCH |
 | `libclang_completion` | `true` | Merge libclang completion when warm |
 | `libclang_goto` | `true` | Use libclang for cross-file F12 |
 | `clangd_binary` | `""` | clangd executable; empty = `PATH` |
 | `clangd_args` | `[]` | Extra clangd arguments |
+| `clangd_extra_fallback_flags` | `[]` | Extra clangd fallbackFlags when there is no compile database |
+| `clangd_working_dir` | `""` | clangd working directory (project root); empty = file directory |
 | `clangd_completion_wait_ms` | `40` | Short synchronous wait (ms) for clangd when its preamble is warm, so the first popup is already semantic and never visibly swaps. `0` = never block (async only, first popup is the builtin fallback) |
 | `enable_clangd_style_completion` | `true` | `true` = fuzzy LSP style, `false` = strict prefix |
 
@@ -311,6 +313,7 @@ values Sublime would otherwise ignore.
 | Setting | Default | Description |
 |---------|---------|-------------|
 | `auto_insert_includes` | `true` | Insert `#include` when a completion is accepted |
+| `fix_duplicate_parens` | `true` | Repair duplicated parentheses after accepting a completion |
 | `cpp_auto_insert_pbds_includes` | `true` | Insert `ext/pb_ds/*` for PBDS completions |
 | `show_status_hint` | `true` | Status bar: engine, call signature, argument index |
 | `enable_hover` | `true` | clangd hover popup |
@@ -327,6 +330,7 @@ values Sublime would otherwise ignore.
 | `lint_timeout` | `12` | Compiler timeout in seconds |
 | `enable_pch` | `true` | Build the `bits/stdc++.h` PCH cache |
 | `show_phantoms` | `false` | Inline diagnostic message blocks under each error. Off by default: every diagnostic always gets a squiggle, and messages are shown on demand (hover the error) or in the diagnostics panel. Turn on to also show inline blocks for confirmed (compiler/clangd) errors |
+| `inline_diagnostics` | `"all"` | End-of-line diagnostic messages (build-output style). `all` = errors + warnings (default); `errors` = errors only (hides warning messages); `off` = disable. Menu: Diagnostics > Inline Messages |
 | `diagnostics_gutter_marker` | `auto` | Gutter icon for confirmed diagnostics. `auto` (default) uses LSP-clangd's own icons (`Packages/LSP/icons/error.png` / `warning.png`) when LSP is installed, otherwise Sublime's built-in `circle` / `dot`. You can also set a built-in name (`dot` / `circle` / `bookmark`), a PNG path, or `""` to disable |
 | `display_language` | `"en"` | `en`, `zh` or `both` |
 | `menu_language` | `"en"` | `en` or `zh`; follows `display_language` |

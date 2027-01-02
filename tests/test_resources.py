@@ -267,6 +267,30 @@ class CompletionDatabaseIntegrityTests(unittest.TestCase):
             self.assertIn(header, detail)
 
 
+class SettingsDocsTests(unittest.TestCase):
+    """每个 SCHEMA 键都必须出现在 README 设置表里（手写表曾漏 4 个键）。"""
+
+    def test_every_schema_key_is_documented(self):
+        from cppassistant_core import ca_settings_schema
+        keys = [k for k, v in ca_settings_schema.SCHEMA.items()
+                if not v.get('legacy')]
+        for name in ("README.md", "README.zh-CN.md"):
+            text = _read(name)
+            missing = [k for k in keys if ('`%s`' % k) not in text]
+            self.assertEqual(missing, [], name)
+
+    def test_generator_covers_every_schema_key(self):
+        from cppassistant_core import ca_settings_schema
+        import runpy
+        mod = runpy.run_path(os.path.join(ROOT, 'tools',
+                                         'gen_settings_table.py'))
+        for lang in ('en', 'zh'):
+            out = '\n'.join(mod['rows'](lang))
+            for key, meta in ca_settings_schema.SCHEMA.items():
+                if meta.get('legacy'):
+                    continue
+                self.assertIn('`%s`' % key, out, (lang, key))
+
 if __name__ == "__main__":
     unittest.main()
 

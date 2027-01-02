@@ -117,5 +117,16 @@ class EscapeTests(unittest.TestCase):
         self.assertEqual(ca_ui.html_escape(None), u"")
 
 
+class InlineHtmlTests(unittest.TestCase):
+    def test_inline_error_html(self):
+        html = ca_ui.inline_phantom_html("error", "expected '; '")
+        self.assertIn('class="ca-inline ca-error"', html)
+        self.assertIn("expected", html)
+
+    def test_inline_warning_html(self):
+        html = ca_ui.inline_phantom_html("warning", "unused")
+        self.assertIn('class="ca-inline ca-warning"', html)
+        self.assertNotIn('class="ca-inline ca-error"', html)
+
 if __name__ == "__main__":
     unittest.main()

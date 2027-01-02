@@ -188,6 +188,11 @@
     // message is shown on demand (hover the error) or in the diagnostics panel.
     // 默认关闭：所有诊断始终画波浪线 + 行号栏图标，消息按需显示（悬停错误处）或进诊断面板。
     "show_phantoms": false,
+    // End-of-line diagnostic messages (like Sublime's build output). "all" (default)
+    // shows errors AND warnings at the end of the offending line; "errors" hides warnings;
+    // "off" turns them off. Toggle via the menu: Diagnostics > Inline Messages.
+    // 行末诊断消息（类似 Sublime 构建输出）。all（默认）错误+警告；errors 仅错误；off 关闭。
+    "inline_diagnostics": "all",
     // Extra arguments passed to the compiler, e.g. ["-I", "D:/libs/include"] / 传给编译器的额外参数，如 ["-I", "D:/libs/include"]
     "compiler_extra_args": [],
     // Extra header search directories. Used by clangd's compile database, / 额外头文件搜索目录。供 clangd 编译数据库、PCH 构建、F12 跨文件跳转使用。

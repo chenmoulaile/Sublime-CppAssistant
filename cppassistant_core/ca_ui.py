@@ -96,6 +96,7 @@ POPUP_CSS = (
     "div.sig-doc { margin-top: 0.3rem; white-space: pre-wrap;"
     " opacity: 0.85; }"
     "div.ca-phantom { font-size: 0.85rem; padding: 0 0.4rem; }"
+    "div.ca-inline { display: inline; font-size: 0.85rem; padding-left: 1.4rem; }"
     "div.ca-error { color: var(--redish, #d02020); }"
     "div.ca-warning { color: var(--yellowish, #b58900); }"
     "</style>"
@@ -138,6 +139,18 @@ def phantom_html(severity, text):
     icon = _ICON_ERROR if sev == "error" else _ICON_WARN
     body = html_escape(text).replace("\n", "<br>")
     return (POPUP_CSS + u'<div class="ca-phantom ca-%s">%s %s</div>'
+            % (sev, icon, body))
+
+
+def inline_phantom_html(severity, text):
+    """行末内联消息（LAYOUT_INLINE phantom）：像 Sublime 构建输出那样贴在行尾。
+
+    颜色复用 ca-error / ca-warning（带 var(--x, #fallback) 兜底），不新增配色。
+    """
+    sev = "error" if severity in ("error", "fatal error", True) else "warning"
+    icon = _ICON_ERROR if sev == "error" else _ICON_WARN
+    body = html_escape(text).replace("\n", " ")
+    return (POPUP_CSS + u'<div class="ca-inline ca-%s">%s %s</div>'
             % (sev, icon, body))
 
 

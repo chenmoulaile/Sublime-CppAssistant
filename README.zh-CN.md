@@ -18,16 +18,15 @@
 
 ---
 
-## 🆕 2.5.0 更新要点
+## 🆕 2.6.0 更新要点
 
 | 变化 | 为什么重要 |
 |------|-----------|
-| **猜测与确认诊断一眼可分** | 即时词法猜测用 `region.cppassistant.*.provisional` 且不画行号栏图标；编译器确认级用独立 scope；过期结果带 `.stale` |
-| **状态栏只有一处，永不残留** | 全部写到同一个 `cppassistant` key，统一 `│` 分段；`formatting...` 等中间态几秒后自动消失 |
-| **弹窗 / 内联 / 面板格式统一** | 一份样式表 + 一个格式化函数；颜色有兜底值，上下文信息保留 |
-| **增量补全更快** | 区间快照让编辑后从最近检查点恢复解析（本地实测快约 3 倍）；补全不再在 UI 线程读盘或启动 clangd |
-| **clangd 更稳** | stderr 环形缓冲留存、崩溃指数退避重启、文档引用计数，clangd 与编译器诊断不再互相覆盖 |
-| **设置单一来源** | 默认值、设置文件与校验共用一份 schema：`clangd_completion_wait_ms` 统一为 40，`diagnostics_gutter_marker` 补进设置文件 |
+| **行末诊断消息** | 错误（默认含警告）直接打印在出错行末尾，与 Sublime 编译器结果的「构建输出」风格一致，不用悬停就能看到错在哪 |
+| **警告可开关** | `inline_diagnostics`：`all`（默认）/ `errors`（不显示警告消息）/ `off`。菜单：Diagnostics → Inline Messages，命令面板也有 |
+| **波浪线覆盖整个 token** | 标点处报错（如 `expected ';'`）不再只画 1 个字符，而是覆盖整段 token |
+| **光标行的消息进状态栏** | 光标移到有诊断的行，状态栏直接显示该行消息，不用精准悬停 |
+| **菜单灰显修复** | 子包改名 `cppassistant_core/`：原名 `cppassistant/` 在 Windows/macOS 上与 `CppAssistant.py` 大小写撞名，Sublime 加载成了子包导致 0 个命令注册 |
 
 完整历史见 [CHANGELOG.md](CHANGELOG.md)。
 
@@ -271,11 +270,14 @@ git clone https://github.com/chenmoulaile/Sublime-CppAssistant CppAssistant
 | `enable_fast_engine` | `true` | FastEngine 提供同文件符号、即时检查、F12 |
 | `enable_libclang_engine` | `true` | libclang 总开关（builtin 模式下默认仍不加载） |
 | `libclang_path` | `""` | libclang 路径；空 = 自动发现 |
+| `libclang_args` | `[]` | 传给 libclang 的额外参数 |
 | `libclang_pch` | `true` | 构建并复用 `bits/stdc++.h` PCH |
 | `libclang_completion` | `true` | 热缓存时合并 libclang 补全 |
 | `libclang_goto` | `true` | 热缓存时用 libclang 跨文件 F12 |
 | `clangd_binary` | `""` | clangd 可执行文件；空 = `PATH` |
 | `clangd_args` | `[]` | 传给 clangd 的额外参数 |
+| `clangd_extra_fallback_flags` | `[]` | 无 compile_commands.json 时的额外 clangd fallbackFlags |
+| `clangd_working_dir` | `""` | clangd 工作目录（项目根）；空则用当前文件目录 |
 | `clangd_completion_wait_ms` | `40` | preamble 已热时对 clangd 的极短同步等待（毫秒），让首弹窗直接是语义结果、不再跳变。`0` = 不阻塞（纯异步，首弹窗为内置兜底） |
 | `enable_clangd_style_completion` | `true` | `true` = LSP 模糊匹配，`false` = 严格前缀 |
 
@@ -284,6 +286,7 @@ git clone https://github.com/chenmoulaile/Sublime-CppAssistant CppAssistant
 | 设置项 | 默认值 | 说明 |
 |--------|--------|------|
 | `auto_insert_includes` | `true` | 接受补全时插入 `#include` |
+| `fix_duplicate_parens` | `true` | 接受补全后是否修复重复括号 |
 | `cpp_auto_insert_pbds_includes` | `true` | PBDS 补全后插入 `ext/pb_ds/*` |
 | `show_status_hint` | `true` | 状态栏显示引擎、调用签名、第几个实参 |
 | `enable_hover` | `true` | clangd 悬停文档 |
@@ -300,6 +303,7 @@ git clone https://github.com/chenmoulaile/Sublime-CppAssistant CppAssistant
 | `lint_timeout` | `12` | 编译器单次超时（秒） |
 | `enable_pch` | `true` | 构建 `bits/stdc++.h` PCH 缓存 |
 | `show_phantoms` | `false` | 每条错误下方的内联消息块。默认关闭：所有诊断始终画波浪线，消息按需显示（悬停错误处）或进诊断面板。开启后会对"已确认级"（编译器/clangd）错误额外显示内联块 |
+| `inline_diagnostics` | `"all"` | 行末诊断消息（构建输出风格）。`all` = 错误 + 警告（默认）；`errors` = 仅错误（不显示警告消息）；`off` = 关闭。菜单：Diagnostics → Inline Messages |
 | `diagnostics_gutter_marker` | `auto` | 已确认级诊断的行号栏图标。`auto`（默认）在已装 LSP 时直接用 LSP-clangd 的图标（`Packages/LSP/icons/error.png` / `warning.png`），否则退回 Sublime 内置 `circle` / `dot`。也可填内置名（`dot` / `circle` / `bookmark`）、PNG 路径，或 `""` 关闭 |
 | `display_language` | `"en"` | `en` / `zh` / `both` |
 | `menu_language` | `"en"` | `en` 或 `zh`，跟随 `display_language` |
