@@ -6,7 +6,7 @@
 
 * ``CppAssistant.sublime-settings`` —— 声明的键与默认值必须与 SCHEMA 一致
   （``tests/test_config.py`` 的防漂移测试强制这一点）；
-* ``cppassistant/ca_config.validate`` —— 遍历 SCHEMA 校验，不再维护
+* ``cppassistant_core/ca_config.validate`` —— 遍历 SCHEMA 校验，不再维护
   CXX_STANDARDS / LINT_ENGINES / DISPLAY_LANGUAGES / MENU_LANGUAGES 重复表；
 * ``CppAssistant._s(key)`` —— 未显式传 default 时用 ``default(key)``。
 

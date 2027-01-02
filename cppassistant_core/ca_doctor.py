@@ -136,7 +136,7 @@ def _chk_version():
 
 @check(u"主插件加载方式")
 def _chk_main_module():
-    """相对导入 `from .cppassistant import ...` 只有在主插件作为
+    """相对导入 `from .cppassistant_core import ...` 只有在主插件作为
     "<包名>.<模块>" 加载时才可用。若被当成裸顶层模块，这里会 FAIL。"""
     main = _main_module()
     if main is None:
@@ -144,6 +144,12 @@ def _chk_main_module():
     name = getattr(main, "__name__", None)
     pkg = getattr(main, "__package__", None)
     if name == "CppAssistant.CppAssistant" and pkg == "CppAssistant":
+        f = (getattr(main, "__file__", u"") or u"").replace(u"\\", u"/")
+        if not f.endswith("CppAssistant.py"):
+            return ("FAIL", u"模块 CppAssistant.CppAssistant 被解析到了 %s —— "
+                            u"子包目录名与主文件 CppAssistant.py 撞名（Windows/"
+                            u"macOS 大小写不敏感），所有命令都不会注册（菜单灰显）。"
+                            u"请把子包目录改名（如 cppassistant_core）。" % f)
         return ("OK", u'作为 "CppAssistant.CppAssistant" 加载，相对导入可用')
     return ("FAIL", u'模块名=%r 包名=%r —— 未以 "<包名>.<模块>" 形式加载，'
                     u"相对导入会失败，命令无法注册" % (name, pkg))
@@ -167,11 +173,20 @@ def _chk_root_init():
 
 @check(u"子模块导入")
 def _chk_submodules():
-    names = ["ca_clangd", "ca_config", "ca_engine", "ca_filters", "ca_fast",
-             "ca_fixes", "ca_menu_language", "ca_semantic", "ca_stdlib_data",
-             "ca_template_packs", "ca_types", "ca_user_snippets"]
+    # 扫描子包目录而不是硬编码清单：新增/删除子模块时检查项自动跟随。
+    names = []
+    try:
+        import CppAssistant.cppassistant_core as _sub
+        sub_dir = os.path.dirname(getattr(_sub, "__file__", ""))
+        if sub_dir and os.path.isdir(sub_dir):
+            names = sorted(fn[:-3] for fn in os.listdir(sub_dir)
+                           if fn.endswith(".py") and fn != "__init__.py")
+    except Exception:
+        names = []
+    if not names:
+        return ("WARN", u"无法枚举子包目录，跳过子模块检查")
     missing = [n for n in names
-               if "CppAssistant.cppassistant.%s" % n not in sys.modules]
+               if "CppAssistant.cppassistant_core.%s" % n not in sys.modules]
     if not missing:
         return ("OK", u"%d 个子模块全部已导入" % len(names))
     return ("FAIL", u"未导入: %s" % ", ".join(missing))
@@ -304,7 +319,7 @@ def _chk_py314():
     if main is not None and getattr(main, "__file__", None):
         targets.append(main.__file__)
     try:
-        import CppAssistant.cppassistant as _sub
+        import CppAssistant.cppassistant_core as _sub
         sub_dir = os.path.dirname(getattr(_sub, "__file__", ""))
         if sub_dir and os.path.isdir(sub_dir):
             for fn in sorted(os.listdir(sub_dir)):

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Unit tests for the zero-dependency FastEngine (cppassistant/ca_fast.py).
+"""Unit tests for the zero-dependency FastEngine (cppassistant_core/ca_fast.py).
 
 Run from the repository root:
 
@@ -14,7 +14,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from cppassistant import ca_fast
+from cppassistant_core import ca_fast
 
 
 SAMPLE = u"""\
@@ -1138,7 +1138,7 @@ class LegacyFallbackGateTests(unittest.TestCase):
 
     def test_strict_prefix_hit_skips_legacy(self):
         calls = []
-        import cppassistant.ca_fast as cf
+        import cppassistant_core.ca_fast as cf
 
         orig = cf._legacy_engine
 
@@ -1163,7 +1163,7 @@ class LegacyFallbackGateTests(unittest.TestCase):
                             for d in items))
 
     def test_no_fast_prefix_hit_still_falls_back(self):
-        import cppassistant.ca_fast as cf
+        import cppassistant_core.ca_fast as cf
         orig = cf._legacy_engine
         calls = []
 
@@ -1262,7 +1262,7 @@ class HotPathReuseTests(unittest.TestCase):
                              "offset %d" % off)
 
     def test_legacy_fallback_not_reused_across_revisions(self):
-        import cppassistant.ca_fast as cf
+        import cppassistant_core.ca_fast as cf
         orig = cf._legacy_engine
         calls = []
 

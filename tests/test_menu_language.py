@@ -12,7 +12,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from cppassistant import ca_menu_language as menu_lang
+from cppassistant_core import ca_menu_language as menu_lang
 
 
 def _read_menu():

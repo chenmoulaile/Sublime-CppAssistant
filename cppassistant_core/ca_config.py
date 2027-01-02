@@ -7,7 +7,7 @@ Sublime 对 ``.sublime-settings`` 只做 JSON 解析，非法值（``"c++2x"``�
 ``CppAssistant: Validate Settings`` 命令都会调用。
 
 校验规则（类型、区间、可选值）不再在本文件硬编码，全部来自
-``cppassistant/ca_settings_schema.SCHEMA`` —— 设置文件的声明、代码默认值与
+``cppassistant_core/ca_settings_schema.SCHEMA`` —— 设置文件的声明、代码默认值与
 校验规则因此只有一个事实来源。
 
 纯函数实现，不依赖 sublime，方便单元测试。

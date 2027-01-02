@@ -19,8 +19,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from cppassistant import ca_clangd
-from cppassistant import ca_engine
+from cppassistant_core import ca_clangd
+from cppassistant_core import ca_engine
 
 
 class ClangdHelperTests(unittest.TestCase):

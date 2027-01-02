@@ -632,7 +632,7 @@ class Wp5DiagnosticTypeTests(unittest.TestCase):
         LintPipelineTests.tearDown(self)
 
     def test_diagnostic_has_named_fields_and_dict_access(self):
-        from cppassistant import ca_types
+        from cppassistant_core import ca_types
         d = ca_types.Diagnostic(line=3, col=7, sev_en="error", code="-Wunused",
                                 msg="unused variable 'x'", zh="未使用变量 x",
                                 tier="compiler")
@@ -647,7 +647,7 @@ class Wp5DiagnosticTypeTests(unittest.TestCase):
         self.assertIn("tier", d)
 
     def test_diagnostic_defaults_for_optional_fields(self):
-        from cppassistant import ca_types
+        from cppassistant_core import ca_types
         d = ca_types.Diagnostic(line=1, col=1, msg="boom")
         self.assertEqual(d.ctx, "")
         self.assertEqual(d.ctx_zh, "")

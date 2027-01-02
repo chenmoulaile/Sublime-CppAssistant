@@ -14,7 +14,7 @@ for path in (ROOT, TESTS):
     if path not in sys.path:
         sys.path.insert(0, path)
 
-from cppassistant import ca_engine, ca_fast, ca_types
+from cppassistant_core import ca_engine, ca_fast, ca_types
 from test_plugin_smoke import _build_sublime_stub
 
 

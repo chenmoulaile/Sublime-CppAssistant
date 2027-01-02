@@ -380,7 +380,7 @@ CA_TEST_LIBCLANG_PCH=1 python -m unittest tests.test_semantic_engine -v
 
 # 与 CI 相同的静态检查
 flake8 . --select=E9,F63,F7,F82
-mypy --ignore-missing-imports --python-version 3.10 cppassistant/ CppAssistant.py
+mypy --ignore-missing-imports --python-version 3.10 cppassistant_core/ CppAssistant.py
 ```
 
 ### 模块划分
@@ -388,17 +388,17 @@ mypy --ignore-missing-imports --python-version 3.10 cppassistant/ CppAssistant.p
 | 文件 | 职责 |
 |------|------|
 | `CppAssistant.py` | Sublime 集成：命令、事件、诊断、格式化、层级、设置 UI |
-| `cppassistant/ca_clangd.py` | 精简 LSP 客户端：补全/悬停/签名/重命名/代码操作/引用/层级 |
-| `cppassistant/ca_fast.py` | FastEngine：增量词法、容错解析、符号索引、调用上下文 |
-| `cppassistant/ca_engine.py` | 旧版引擎：类型环境、成员签名、格式化兜底、编译器输出解析 |
-| `cppassistant/ca_semantic.py` | 可选 libclang ctypes 引擎，PCH 加速 |
-| `cppassistant/ca_stdlib_data.py` | STL/竞赛补全数据、PBDS 命名空间、C++20 子集、翻译表 |
-| `cppassistant/ca_template_packs.py` | 模板包目录、XML 生成、安装 |
-| `cppassistant/ca_user_snippets.py` | 用户 `.sublime-snippet` 加载器（缓存 + 来源标注） |
-| `cppassistant/ca_fixes.py` | 全角标点扫描/替换（只处理代码区） |
-| `cppassistant/ca_config.py` | 设置项校验 |
-| `cppassistant/ca_filters.py` | 诊断过滤归一化 |
-| `cppassistant/ca_menu_language.py` | 菜单翻译覆盖包生成 |
+| `cppassistant_core/ca_clangd.py` | 精简 LSP 客户端：补全/悬停/签名/重命名/代码操作/引用/层级 |
+| `cppassistant_core/ca_fast.py` | FastEngine：增量词法、容错解析、符号索引、调用上下文 |
+| `cppassistant_core/ca_engine.py` | 旧版引擎：类型环境、成员签名、格式化兜底、编译器输出解析 |
+| `cppassistant_core/ca_semantic.py` | 可选 libclang ctypes 引擎，PCH 加速 |
+| `cppassistant_core/ca_stdlib_data.py` | STL/竞赛补全数据、PBDS 命名空间、C++20 子集、翻译表 |
+| `cppassistant_core/ca_template_packs.py` | 模板包目录、XML 生成、安装 |
+| `cppassistant_core/ca_user_snippets.py` | 用户 `.sublime-snippet` 加载器（缓存 + 来源标注） |
+| `cppassistant_core/ca_fixes.py` | 全角标点扫描/替换（只处理代码区） |
+| `cppassistant_core/ca_config.py` | 设置项校验 |
+| `cppassistant_core/ca_filters.py` | 诊断过滤归一化 |
+| `cppassistant_core/ca_menu_language.py` | 菜单翻译覆盖包生成 |
 
 CI 会跑 flake8、mypy、Python 3.9 / 3.10 / 3.12 / 3.14 的单元测试、libclang 测试，
 并在打 tag 时构建 `.sublime-package`。

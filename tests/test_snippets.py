@@ -13,7 +13,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from cppassistant import ca_template_packs, ca_user_snippets
+from cppassistant_core import ca_template_packs, ca_user_snippets
 
 EXPECTED_PACKS = {"geometry", "graph", "ds", "strings", "math"}
 

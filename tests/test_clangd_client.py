@@ -11,7 +11,7 @@ import threading
 import types
 import unittest
 
-from cppassistant import ca_clangd
+from cppassistant_core import ca_clangd
 
 
 class _FakePipe(object):

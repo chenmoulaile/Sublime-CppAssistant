@@ -57,12 +57,12 @@
 
 1. **诊断漏报/误报**
    - 双层管线仍成立：即时基础检查（`run_basic_check`）+ 完整检查（`run_lint`），触发与防抖在 `CaEventListener._maybe_lint`（`CppAssistant.py:1535` 起）。
-   - 过滤不吞真错误：`diagnostic_filters` / `suppress_unused_warnings` 的归一与展开（`CppAssistant.py:1859` `_diag_filter_codes`、`:1864` `_diag_filter_flags` → `cppassistant/ca_filters.py`）。
+   - 过滤不吞真错误：`diagnostic_filters` / `suppress_unused_warnings` 的归一与展开（`CppAssistant.py:1859` `_diag_filter_codes`、`:1864` `_diag_filter_flags` → `cppassistant_core/ca_filters.py`）。
    - clangd 模式不静默清零：client ready 但文档未同步（未保存/超大文件）必须置 `compiler_stale` 并回退 `run_lint`，不得表现为"零诊断=干净"。
    - transient 成员表达式抑制只作用于光标停留处，不吞其它诊断。
    - 验证：`tests/test_lint_pipeline.py` + 全量套件。
 2. **宏与类型别名**
-   - 宏结构与别名识别在 `cppassistant/ca_types.py`（`Macro`、`_MACRO_RE`、`_UNDEF_RE`），补全集成在 `ca_engine.py` / `ca_fast.py`。
+   - 宏结构与别名识别在 `cppassistant_core/ca_types.py`（`Macro`、`_MACRO_RE`、`_UNDEF_RE`），补全集成在 `ca_engine.py` / `ca_fast.py`。
    - 检查点：对象宏作为类型别名展开、函数宏实例化与嵌套模板参数（`Vec<int>` 尖括号形式与 `VEC(int)` 调用形式都支持）、别名链/环终止、宏名本身仍是候选、非类型宏不产生容器成员。
    - `#undef` 语义：`ca_types.parse_macros` 按行序处理 undef（undef 后再 define 取新值）；`ca_fast._parse_pp` 的 undef 分支删宏与对应 `macro` 符号；`ca_engine` 侧宏条目按定义位置过滤（光标后定义的宏不可见）。已知限制：`#if 0` 禁用分支内的 `#define`/代码不做条件求值，禁用块内诊断可能假阳性（词法级最小实现，按现状记录，不作为缺陷修复目标）。
    - 验证：`tests/test_macro_completion.py` + `tests/test_fast_engine.py`（undef/位置/调用形式用例）+ 全量套件。
@@ -75,7 +75,7 @@
 4. **Sublime 命令集成**
    - 每个 `run_command("ca_*")` 调用点都有真实 Command 类且类名符合 CamelCase+`Command` 约定（`tests/test_command_integrity.py` 静态兜底，源自 XC1 回归）。
    - `CppAssistant.sublime-commands` / `Main.sublime-menu` / `Default.sublime-keymap` 引用的命令真实存在；新增命令三处同步。
-   - 菜单汉化 overlay（`cppassistant/ca_menu_language.py`）生成的命令 id 与实际命令一致；验证 `tests/test_menu_language.py`。
+   - 菜单汉化 overlay（`cppassistant_core/ca_menu_language.py`）生成的命令 id 与实际命令一致；验证 `tests/test_menu_language.py`。
    - 模块导入冒烟：`tests/test_plugin_smoke.py`（sublime stub 下整个 `CppAssistant.py` 可导入、命令已注册）。
 5. **模板编译与回归**
    - `templates/**/*.sublime-snippet` 的 C++ 体逐个 `g++ -fsyntax-only`（`tests/test_template_compile.py`；无编译器时跳过，报告注明"未运行"）。

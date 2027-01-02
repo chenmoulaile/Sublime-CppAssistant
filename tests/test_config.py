@@ -9,7 +9,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from cppassistant import ca_config
+from cppassistant_core import ca_config
 
 
 class SettingsValidationTests(unittest.TestCase):
@@ -110,7 +110,7 @@ class SchemaDriftTests(unittest.TestCase):
         return json.loads(text)
 
     def test_no_default_drift_between_code_and_settings(self):
-        from cppassistant import ca_settings_schema
+        from cppassistant_core import ca_settings_schema
         declared = self._declared()
         for key, meta in ca_settings_schema.SCHEMA.items():
             if meta.get("legacy"):
@@ -120,14 +120,14 @@ class SchemaDriftTests(unittest.TestCase):
                              u"%s 默认值漂移" % key)
 
     def test_legacy_keys_are_not_declared_in_settings(self):
-        from cppassistant import ca_settings_schema
+        from cppassistant_core import ca_settings_schema
         declared = self._declared()
         for key, meta in ca_settings_schema.SCHEMA.items():
             if meta.get("legacy"):
                 self.assertNotIn(key, declared, key)
 
     def test_default_lookup(self):
-        from cppassistant import ca_settings_schema
+        from cppassistant_core import ca_settings_schema
         self.assertIsNone(ca_settings_schema.default("no_such_key"))
         self.assertEqual(
             ca_settings_schema.default("clangd_completion_wait_ms"), 40)
@@ -136,7 +136,7 @@ class SchemaDriftTests(unittest.TestCase):
             ca_settings_schema.default("diagnostics_gutter_marker"), "auto")
 
     def test_schema_validate_has_same_signature_as_ca_config(self):
-        from cppassistant import ca_settings_schema
+        from cppassistant_core import ca_settings_schema
         for data in ({}, {"lint_engine": "gcc"}, {"cxx_standard": "c++2x"}):
             self.assertEqual(ca_settings_schema.validate(data),
                              ca_config.validate(data))

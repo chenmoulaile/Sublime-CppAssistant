@@ -205,13 +205,13 @@ class CompletionDisplayTests(unittest.TestCase):
 
     # -- triggers ----------------------------------------------------------
     def test_no_trigger_contains_snippet_placeholders(self):
-        from cppassistant import ca_stdlib_data as data
+        from cppassistant_core import ca_stdlib_data as data
         bad = [x["trigger"] for x in data.STD_ITEMS_ALL
                if "$" in x["trigger"] or "<" in x["trigger"]]
         self.assertEqual(bad, [])
 
     def test_vector_has_exactly_one_entry(self):
-        from cppassistant import ca_stdlib_data as data
+        from cppassistant_core import ca_stdlib_data as data
         hits = [x for x in data.STD_ITEMS_ALL
                 if x["trigger"] == "vector"]
         self.assertEqual(len(hits), 1)
@@ -284,7 +284,7 @@ class FastEngineContextTests(unittest.TestCase):
     """Context rules that used to surface as visible bugs."""
 
     def test_typedef_vector_members(self):
-        from cppassistant import ca_fast
+        from cppassistant_core import ca_fast
         src = ("typedef std::vector<int> VI;\n"
                "int main() {\n    VI a;\n    a.\n}\n")
         off = src.index("a.\n") + 2
@@ -294,7 +294,7 @@ class FastEngineContextTests(unittest.TestCase):
         self.assertIn("size", triggers)
 
     def test_using_alias_vector_members(self):
-        from cppassistant import ca_fast
+        from cppassistant_core import ca_fast
         src = ("using VI = std::vector<int>;\n"
                "int main() {\n    VI a;\n    a.pu\n}\n")
         off = src.index("a.pu") + 4
@@ -303,7 +303,7 @@ class FastEngineContextTests(unittest.TestCase):
         self.assertEqual(triggers, ["push_back"])
 
     def test_empty_prefix_does_not_dump_the_stl(self):
-        from cppassistant import ca_fast
+        from cppassistant_core import ca_fast
         src = "int main() {\n    int n = \n    return 0;\n}\n"
         off = src.index("int n = ") + len("int n = ")
         items = ca_fast.complete(src, off, prefix="")
@@ -312,7 +312,7 @@ class FastEngineContextTests(unittest.TestCase):
         self.assertLess(len(items), 20)
 
     def test_member_access_keeps_full_list(self):
-        from cppassistant import ca_fast
+        from cppassistant_core import ca_fast
         src = "int main() {\n    std::vector<int> v;\n    v.\n}\n"
         off = src.index("v.\n") + 2
         items = ca_fast.complete(src, off, prefix="")

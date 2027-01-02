@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Tests for run_command() reference integrity across the plugin sources.
 
-Every ``run_command("ca_...")`` call site in CppAssistant.py / cppassistant/
+Every ``run_command("ca_...")`` call site in CppAssistant.py / cppassistant_core/
 must name a command the plugin actually defines, and every command class
 must follow the Sublime naming convention: a CamelCase name ending in
 ``Command`` whose remainder maps back to the snake_case command name.
@@ -29,9 +29,9 @@ _COMMAND_CLASS_RES = (
 
 
 def _plugin_sources():
-    """插件全部 Python 源文件路径（宿主 + cppassistant 包）。"""
+    """插件全部 Python 源文件路径（宿主 + cppassistant_core 包）。"""
     files = [os.path.join(ROOT, "CppAssistant.py")]
-    pkg = os.path.join(ROOT, "cppassistant")
+    pkg = os.path.join(ROOT, "cppassistant_core")
     for name in sorted(os.listdir(pkg)):
         if name.endswith(".py"):
             files.append(os.path.join(pkg, name))

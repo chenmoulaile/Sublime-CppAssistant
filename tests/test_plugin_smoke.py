@@ -182,7 +182,7 @@ class PluginSmokeTests(unittest.TestCase):
         self.assertIn("1 more line", item[3])
 
     def test_pbds_includes_are_attached(self):
-        from cppassistant import ca_engine
+        from cppassistant_core import ca_engine
         src = "int main() {\n    __gnu_pbds::\n}\n"
         offset = src.index("__gnu_pbds::") + len("__gnu_pbds::")
         items = ca_engine.analyze(src, offset)

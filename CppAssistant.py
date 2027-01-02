@@ -2,10 +2,10 @@
 """CppAssistant —— Sublime Text 4 C++ 辅助插件（内嵌真实 clangd 引擎 + 汉化版）
 
 补全引擎（v1.4.0 起移植 LSP-clangd，直接驱动真实 clangd 语言服务器）：
-  - 内嵌最小 LSP 客户端（cppassistant/ca_clangd.py）：stdio JSON-RPC 与
+  - 内嵌最小 LSP 客户端（cppassistant_core/ca_clangd.py）：stdio JSON-RPC 与
     clangd 通信，补全结果为编译器级语义准确度（签名、重载、成员、局部变量）
   - 用户代码片段（User 包里的 .sublime-snippet）+ 内置片段排最前面
-  - 内置兜底由 FastEngine（cppassistant/ca_fast.py，零依赖增量结构引擎）
+  - 内置兜底由 FastEngine（cppassistant_core/ca_fast.py，零依赖增量结构引擎）
     提供同文件局部符号，再合并内置 STL 数据库
   - 无 clangd 时自动回退，零配置可用
 
@@ -35,27 +35,27 @@ import sublime_plugin
 # 子包导入：Sublime 始终以 "<包名>.模块" 的形式加载根级插件，相对导入
 # 一定可用。这里不再修改模块搜索路径 —— 那会影响其它包（Package Control
 # 审查意见），也没有必要。
-from .cppassistant import ca_clangd  # noqa: E402
-from .cppassistant import ca_config  # noqa: E402
-from .cppassistant import ca_doctor  # noqa: E402
-from .cppassistant import ca_engine  # noqa: E402
-from .cppassistant import ca_filters  # noqa: E402
-from .cppassistant import ca_fast  # noqa: E402
-from .cppassistant import ca_fixes  # noqa: E402
-from .cppassistant import ca_menu_language  # noqa: E402
-from .cppassistant import ca_semantic  # noqa: E402
-from .cppassistant import ca_settings_schema  # noqa: E402
-from .cppassistant import ca_state  # noqa: E402
-from .cppassistant import ca_template_packs  # noqa: E402
-from .cppassistant import ca_types  # noqa: E402
-from .cppassistant import ca_ui  # noqa: E402
-from .cppassistant import ca_user_snippets  # noqa: E402
-from .cppassistant.ca_stdlib_data import (  # noqa: E402
+from .cppassistant_core import ca_clangd  # noqa: E402
+from .cppassistant_core import ca_config  # noqa: E402
+from .cppassistant_core import ca_doctor  # noqa: E402
+from .cppassistant_core import ca_engine  # noqa: E402
+from .cppassistant_core import ca_filters  # noqa: E402
+from .cppassistant_core import ca_fast  # noqa: E402
+from .cppassistant_core import ca_fixes  # noqa: E402
+from .cppassistant_core import ca_menu_language  # noqa: E402
+from .cppassistant_core import ca_semantic  # noqa: E402
+from .cppassistant_core import ca_settings_schema  # noqa: E402
+from .cppassistant_core import ca_state  # noqa: E402
+from .cppassistant_core import ca_template_packs  # noqa: E402
+from .cppassistant_core import ca_types  # noqa: E402
+from .cppassistant_core import ca_ui  # noqa: E402
+from .cppassistant_core import ca_user_snippets  # noqa: E402
+from .cppassistant_core.ca_stdlib_data import (  # noqa: E402
     SNIPPETS, en_detail, PBDS_HEADERS)
 
 # 插件版本（单一事实来源）。doctor 用它报告"当前实际加载的代码版本"，
 # 与 messages.json 的最高版本键、CHANGELOG 保持一致；发版时同步 bump。
-PLUGIN_VERSION = "2.5.0"
+PLUGIN_VERSION = "2.5.1"
 
 
 def _hidden_window_startupinfo():
@@ -71,7 +71,7 @@ def _hidden_window_startupinfo():
 
 _SETTINGS = "CppAssistant.sublime-settings"
 _settings_obj = None
-# WP5: 所有模块级可变容器收敛到 cppassistant.ca_state.STATE，这里保留同名
+# WP5: 所有模块级可变容器收敛到 cppassistant_core.ca_state.STATE，这里保留同名
 # 别名指向 STATE 的字段（同一对象），既有引用与测试无需改写。
 _compiler_cache = ca_state.STATE.compiler_cache
 _semantic_state = ca_state.STATE.semantic_state

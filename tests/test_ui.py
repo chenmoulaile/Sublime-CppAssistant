@@ -3,7 +3,7 @@
 import re
 import unittest
 
-from cppassistant import ca_ui
+from cppassistant_core import ca_ui
 
 
 class ScopeTests(unittest.TestCase):

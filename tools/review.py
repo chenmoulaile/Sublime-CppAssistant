@@ -47,7 +47,7 @@ import sys
 import tokenize
 
 # tools/review.py -> plugin root (the directory holding CppAssistant.py,
-# cppassistant/ and tests/).  Deriving it from __file__ is what makes the
+# cppassistant_core/ and tests/).  Deriving it from __file__ is what makes the
 # gate runnable from any working directory.
 PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TESTS_DIRNAME = "tests"
@@ -200,7 +200,7 @@ CI_TOOL_ARGS = {
     "mypy": (
         ("--ignore-missing-imports", "--python-version", "3.10",
          "--disable-error-code=var-annotated",
-         "cppassistant/", "CppAssistant.py"),
+         "cppassistant_core/", "CppAssistant.py"),
     ),
 }
 

@@ -412,7 +412,7 @@ CA_TEST_LIBCLANG_PCH=1 python -m unittest tests.test_semantic_engine -v
 
 # Lint / types (same commands as CI)
 flake8 . --select=E9,F63,F7,F82
-mypy --ignore-missing-imports --python-version 3.10 cppassistant/ CppAssistant.py
+mypy --ignore-missing-imports --python-version 3.10 cppassistant_core/ CppAssistant.py
 ```
 
 ### Modules
@@ -420,17 +420,17 @@ mypy --ignore-missing-imports --python-version 3.10 cppassistant/ CppAssistant.p
 | File | Responsibility |
 |------|----------------|
 | `CppAssistant.py` | Sublime integration: commands, events, diagnostics, formatting, hierarchy, settings UI |
-| `cppassistant/ca_clangd.py` | Minimal LSP client: JSON-RPC, completion/hover/signature/rename/code actions/references/hierarchy |
-| `cppassistant/ca_fast.py` | FastEngine: incremental lexer, tolerant parser, symbol index, call context |
-| `cppassistant/ca_engine.py` | Legacy engine: type environment, member signatures, formatting fallbacks, compiler output parsing |
-| `cppassistant/ca_semantic.py` | Optional libclang ctypes engine with PCH acceleration |
-| `cppassistant/ca_stdlib_data.py` | STL/CP completion data, PBDS namespace, C++20 subset, translations |
-| `cppassistant/ca_template_packs.py` | Bundled template pack catalogue, XML generation, installation |
-| `cppassistant/ca_user_snippets.py` | User `.sublime-snippet` loader with caching and origin labels |
-| `cppassistant/ca_fixes.py` | Full-width punctuation scanner/rewriter (code regions only) |
-| `cppassistant/ca_config.py` | Settings schema validation |
-| `cppassistant/ca_filters.py` | Diagnostic filter normalization |
-| `cppassistant/ca_menu_language.py` | Menu translation overlay generator |
+| `cppassistant_core/ca_clangd.py` | Minimal LSP client: JSON-RPC, completion/hover/signature/rename/code actions/references/hierarchy |
+| `cppassistant_core/ca_fast.py` | FastEngine: incremental lexer, tolerant parser, symbol index, call context |
+| `cppassistant_core/ca_engine.py` | Legacy engine: type environment, member signatures, formatting fallbacks, compiler output parsing |
+| `cppassistant_core/ca_semantic.py` | Optional libclang ctypes engine with PCH acceleration |
+| `cppassistant_core/ca_stdlib_data.py` | STL/CP completion data, PBDS namespace, C++20 subset, translations |
+| `cppassistant_core/ca_template_packs.py` | Bundled template pack catalogue, XML generation, installation |
+| `cppassistant_core/ca_user_snippets.py` | User `.sublime-snippet` loader with caching and origin labels |
+| `cppassistant_core/ca_fixes.py` | Full-width punctuation scanner/rewriter (code regions only) |
+| `cppassistant_core/ca_config.py` | Settings schema validation |
+| `cppassistant_core/ca_filters.py` | Diagnostic filter normalization |
+| `cppassistant_core/ca_menu_language.py` | Menu translation overlay generator |
 
 CI runs flake8, mypy, the unit tests on Python 3.9 / 3.10 / 3.12 / 3.14, the
 libclang tests, and builds the `.sublime-package` on every tag.

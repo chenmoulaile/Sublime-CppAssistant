@@ -7,7 +7,7 @@
 
 import unittest
 
-from cppassistant import ca_state
+from cppassistant_core import ca_state
 
 
 class StateClearTests(unittest.TestCase):

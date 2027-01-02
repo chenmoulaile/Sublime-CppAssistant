@@ -1,0 +1,15 @@
+CppAssistant 2.5.1
+
+- Fixed the CppAssistant menu being greyed out on Windows and macOS.
+  The helper subpackage was named cppassistant/, which collides
+  case-insensitively with the main plugin module CppAssistant.py. Sublime's
+  plugin loader resolves CppAssistant.CppAssistant with a directory-first
+  lookup, so on case-insensitive filesystems it loaded the subpackage's
+  __init__.py (which defines no commands) instead of the plugin module -
+  zero commands registered and every CppAssistant menu item disabled.
+  The subpackage is now cppassistant_core/.
+- Added regression tests so no directory can shadow a root module again, and
+  Doctor now reports a FAIL when CppAssistant.CppAssistant resolves to
+  anything other than CppAssistant.py.
+
+See CHANGELOG.md for details.

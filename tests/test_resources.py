@@ -91,7 +91,7 @@ class ResourceTests(unittest.TestCase):
         if sys.version_info < (3, 8):
             self.skipTest("ast.parse(feature_version=...) needs Python 3.8+")
         files = [os.path.join(ROOT, "CppAssistant.py")]
-        files.extend(glob.glob(os.path.join(ROOT, "cppassistant", "*.py")))
+        files.extend(glob.glob(os.path.join(ROOT, "cppassistant_core", "*.py")))
         for path in files:
             with open(path, "r", encoding="utf-8") as f:
                 source = f.read()
@@ -227,7 +227,7 @@ class CompletionDatabaseIntegrityTests(unittest.TestCase):
     def setUpClass(cls):
         if ROOT not in sys.path:
             sys.path.insert(0, ROOT)
-        from cppassistant import ca_stdlib_data
+        from cppassistant_core import ca_stdlib_data
         cls.data = ca_stdlib_data
 
     def test_no_duplicate_member_triggers(self):
@@ -269,3 +269,36 @@ class CompletionDatabaseIntegrityTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CaseCollisionTests(unittest.TestCase):
+    """大小写不敏感文件系统（Windows / macOS）上的子包撞名回归。
+
+    Sublime 以 CppAssistant.CppAssistant 形式导入主模块。Python 的
+    FileFinder 解析子模块时先找同名目录再找 .py 文件；若存在
+    cppassistant/ 目录，它在 Windows/macOS 上会命中 CppAssistant，
+    于是 CppAssistant.CppAssistant 被解析成那个子包的 __init__.py
+    （没有任何 Command 类）→ 0 个命令注册 → 整个菜单灰显。
+    所以子包目录名必须与主文件 CppAssistant.py 不同（忽略大小写）。
+    """
+
+    def test_no_subpackage_name_collides_with_main_module(self):
+        dirs = [n for n in os.listdir(ROOT)
+                if os.path.isdir(os.path.join(ROOT, n))]
+        collide = [n for n in dirs if n.lower() == 'cppassistant']
+        self.assertEqual(
+            collide, [],
+            '目录 %r 在 Windows/macOS 上会遮蔽 CppAssistant.py，'
+            '导致命令全部不注册、菜单灰显' % (collide,))
+
+    def test_no_directory_shadows_a_root_module(self):
+        # ST 的插件加载走 imp.find_module(name, [pkg_dir])：它先 stat(path/name)
+        # 判断目录，再查 .py 文件。Windows/macOS 大小写不敏感 => 任何与根级 .py
+        # 模块同名的目录（忽略大小写）都会把该模块劫持成包，命令全部不注册。
+        dirs = [n for n in os.listdir(ROOT)
+                if os.path.isdir(os.path.join(ROOT, n))]
+        mods = [n[:-3] for n in os.listdir(ROOT) if n.endswith('.py')]
+        clashes = [(m, d) for m in mods for d in dirs
+                   if m.lower() == d.lower()]
+        self.assertEqual(clashes, [],
+                         '目录在 Windows/macOS 上会遮蔽同名模块：%r' % (clashes,))

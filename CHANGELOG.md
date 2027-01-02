@@ -3,6 +3,25 @@
 All notable changes to CppAssistant are documented here. The project follows
 semantic versioning; Package Control installs the newest tag.
 
+## v2.5.1 — 2027-01-02
+
+### Fixed
+
+- **Greyed-out CppAssistant menu on Windows/macOS (root cause).** The helper
+  subpackage was named `cppassistant/`, which collides case-insensitively with
+  the main plugin module `CppAssistant.py`. Sublime's plugin loader resolves
+  `CppAssistant.CppAssistant` with a directory-first lookup, so on
+  case-insensitive filesystems it imported the subpackage's `__init__.py`
+  (no Command classes) instead of the plugin module: zero commands
+  registered, every CppAssistant menu item disabled. The subpackage is now
+  `cppassistant_core/` (imports, tools, CI paths and docs updated).
+- **Regression guards.** `tests/test_resources.py` now asserts that no
+  directory shadows a root module (case-insensitive), and Doctor fails the
+  main-plugin load-mode check when `CppAssistant.CppAssistant` resolves to
+  anything other than `CppAssistant.py`.
+- **Doctor submodule check** enumerates the subpackage directory instead of a
+  stale hard-coded module list.
+
 ## v2.5.0 — 2026-12-27
 
 ### Added

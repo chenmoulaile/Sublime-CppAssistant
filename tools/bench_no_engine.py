@@ -2,7 +2,7 @@
 """No-engine performance benchmark for CppAssistant.
 
 Measures the latency of the builtin pure-Python path
-(cppassistant.ca_fast.FastEngine) on synthetic competitive-programming
+(cppassistant_core.ca_fast.FastEngine) on synthetic competitive-programming
 sources.  The optional clangd engine is never started, so the numbers are
 the "no-engine" baseline that later optimizations of the builtin path are
 judged against.
@@ -62,7 +62,7 @@ PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PLUGIN_ROOT not in sys.path:
     sys.path.insert(0, PLUGIN_ROOT)
 
-import cppassistant.ca_fast as ca_fast  # noqa: E402
+import cppassistant_core.ca_fast as ca_fast  # noqa: E402
 
 
 # ---------------------------------------------------------------------------

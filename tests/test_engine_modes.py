@@ -195,7 +195,7 @@ class EngineModeTests(unittest.TestCase):
 
     # -- pure-local completion still works --------------------------------
     def test_builtin_completion_needs_no_clangd(self):
-        from cppassistant import ca_fast
+        from cppassistant_core import ca_fast
         src = "struct S { int member; };\nint main(){ S s; s.mem }\n"
         offset = src.index("s.mem") + 5
         items = ca_fast.complete(src, offset)
@@ -204,7 +204,7 @@ class EngineModeTests(unittest.TestCase):
         self.assertIn("member", triggers)
 
     def test_builtin_signature_comes_from_fast_engine(self):
-        from cppassistant import ca_fast
+        from cppassistant_core import ca_fast
         src = ("void solve(int n, vector<int>& a) {\n}\n"
                "int main(){\n    solve(n, a);\n}\n")
         info = ca_fast.call_info(src, src.index("a);") + 1)
