@@ -1,0 +1,13 @@
+CppAssistant 2.7.0
+
+- Completion no longer waits on parsing. After you type, a background thread
+  pre-parses the buffer (incremental) while you pause between keystrokes, so
+  the completion popup hits the cache instead of blocking the UI on parsing.
+  In real-typing simulations the median popup latency dropped from ~55ms to
+  ~1.5-2ms for normal typing speeds; candidates are identical to a fresh parse.
+  Turn it off with prewarm_analysis if you ever want to.
+- Parser/lexer micro-optimizations (regex-assisted identifier and number
+  scanning, fewer per-token function calls, no redundant interval snapshots
+  after an incremental resume).
+
+See CHANGELOG.md for details.

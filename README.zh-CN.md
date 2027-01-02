@@ -18,15 +18,12 @@
 
 ---
 
-## 🆕 2.6.0 更新要点
+## 🆕 2.7.0 更新要点
 
 | 变化 | 为什么重要 |
 |------|-----------|
-| **行末诊断消息** | 错误（默认含警告）直接打印在出错行末尾，与 Sublime 编译器结果的「构建输出」风格一致，不用悬停就能看到错在哪 |
-| **警告可开关** | `inline_diagnostics`：`all`（默认）/ `errors`（不显示警告消息）/ `off`。菜单：Diagnostics → Inline Messages，命令面板也有 |
-| **波浪线覆盖整个 token** | 标点处报错（如 `expected ';'`）不再只画 1 个字符，而是覆盖整段 token |
-| **光标行的消息进状态栏** | 光标移到有诊断的行，状态栏直接显示该行消息，不用精准悬停 |
-| **菜单灰显修复** | 子包改名 `cppassistant_core/`：原名 `cppassistant/` 在 Windows/macOS 上与 `CppAssistant.py` 大小写撞名，Sublime 加载成了子包导致 0 个命令注册 |
+| **补全不再等解析** | 每次按键后的空隙，后台线程增量预解析当前文件，弹窗直接命中缓存、不在 UI 线程做解析。模拟打字中弹窗耗时中位从 ~55ms 降到 ~1.5–2ms |
+| **预热可开关** | 设置项 `prewarm_analysis`（默认 `true`），需要纯按需解析时可关闭 |
 
 完整历史见 [CHANGELOG.md](CHANGELOG.md)。
 
@@ -265,6 +262,7 @@ git clone https://github.com/chenmoulaile/Sublime-CppAssistant CppAssistant
 | 设置项 | 默认值 | 说明 |
 |--------|--------|------|
 | `enable_completions` | `true` | 补全总开关 |
+| `prewarm_analysis` | `true` | 按键后空闲 50ms 在后台预解析，补全弹窗直接命中缓存、不在 UI 线程等解析 |
 | `completion_engine` | `"builtin"` | `builtin` = 纯 Python，不启动 clangd、不加载 libclang；`auto` = 有 clangd 就用；`clangd` = 强制语义引擎 |
 | `builtin_uses_libclang` | `false` | builtin 模式下是否允许使用已预热的 libclang |
 | `enable_fast_engine` | `true` | FastEngine 提供同文件符号、即时检查、F12 |

@@ -28,6 +28,7 @@ builds embed Python 3.3.
 import bisect
 import collections
 import re
+import threading
 import time
 
 try:
@@ -446,6 +447,13 @@ def _scan_raw_string(text, start, prefix_len, line, col):
     return end, line, col, terminator, True
 
 
+# Precompiled matchers for hot lexer loops (regex runs in C instead of a
+# per-character Python while loop); trailing fallback loop preserves exact
+# semantics for non-ASCII / exponent edge cases.
+_IDENT_ASCII_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_NUM_ASCII_RE = re.compile(r"[0-9A-Za-z_'.]+")
+
+
 def _lex(text, offset, line, col, state, states, comment_ranges=None):
     """Lex ``text`` from ``offset``.
 
@@ -666,7 +674,8 @@ def _lex(text, offset, line, col, state, states, comment_ranges=None):
                 at_line_start = False
                 continue
 
-            j = i + 1
+            m = _IDENT_ASCII_RE.match(text, i)
+            j = m.end() if m is not None else i + 1
             while j < n and _is_id_cont(text[j]):
                 j += 1
             word = text[i:j]
@@ -680,7 +689,8 @@ def _lex(text, offset, line, col, state, states, comment_ranges=None):
 
         # Numbers ------------------------------------------------------
         if ch.isdigit() or (ch == "." and i + 1 < n and text[i + 1].isdigit()):
-            j = i + 1
+            m = _NUM_ASCII_RE.match(text, i)
+            j = m.end() if m is not None else i + 1
             while j < n:
                 cj = text[j]
                 if cj.isalnum() or cj in "_'.":
@@ -1386,7 +1396,7 @@ class _Parser(object):
         part_start = start
         paren = bracket = brace = angle = 0
         for i in range(start, end):
-            s = self._text(i)
+            s = self._tok_text[i]
             if s == "(":
                 paren += 1
             elif s == ")":
@@ -1416,7 +1426,7 @@ class _Parser(object):
         """True when token ``k`` sits inside a matched bracket pair."""
         j = k - 1
         while j >= lo:
-            if self._text(j) in "([{":
+            if self._tok_text[j] in "([{":
                 close = self.match.get(j)
                 if close is not None and k < close < hi:
                     return True
@@ -1426,7 +1436,7 @@ class _Parser(object):
     def _find_angle_close(self, open_idx, end):
         depth = 0
         for i in range(open_idx, end):
-            s = self._text(i)
+            s = self._tok_text[i]
             if s == "<":
                 depth += 1
             elif s == ">":
@@ -1439,11 +1449,11 @@ class _Parser(object):
 
     def _name_after_keyword(self, keyword_idx, end):
         i = keyword_idx + 1
-        if self._text(keyword_idx) == "enum" and i < end and \
-                self._text(i) == "class":
+        if self._tok_text[keyword_idx] == "enum" and i < end and \
+                self._tok_text[i] == "class":
             i += 1
         while i < end:
-            s = self._text(i)
+            s = self._tok_text[i]
             tok = self.tokens[i]
             if tok.kind == "id" and s not in ("final", "class", "struct"):
                 return i
@@ -1670,19 +1680,25 @@ class _Parser(object):
         targets = sorted(set(t for t in targets if t >= i))
         ti = 0
         captured_target = False
-        while i < self.n:
+        tokens = self.tokens
+        tok_text = self._tok_text
+        token_scope = self.token_scope
+        n_tok = self.n
+        _active_scope = self._active_scope
+        while i < n_tok:
             if ti < len(targets) and i == targets[ti]:
                 self._capture(i, stack, stmt_start, paren_depth)
                 if capture_at is not None and i == capture_at:
                     captured_target = True
                 ti += 1
-            tok = self.tokens[i]
-            s = self.text[tok.start:tok.end]
+            tok = tokens[i]
+            s = tok_text[i]
             scope = stack[-1]
-            active = self._active_scope(scope)
+            active = (scope if scope.kind != "initializer"
+                      else _active_scope(scope))
 
             if tok.kind == "pp":
-                self.token_scope[i] = active
+                token_scope[i] = active
                 self._parse_pp(tok, active)
                 stmt_start = i + 1
                 i += 1
@@ -1702,10 +1718,10 @@ class _Parser(object):
                     # the "declarators after a type body" window.
                     self._pending_type = None
                 if child.kind == "initializer":
-                    self.token_scope[i] = active
+                    token_scope[i] = active
                     stack.append(child)
                 else:
-                    self.token_scope[i] = child
+                    token_scope[i] = child
                     stack.append(child)
                     stmt_start = i + 1
                 i += 1
@@ -1723,9 +1739,9 @@ class _Parser(object):
                         if sym.end_offset is None:
                             sym.end_offset = closed.end
                     if closed.kind == "initializer":
-                        self.token_scope[i] = self._active_scope(stack[-1])
+                        token_scope[i] = self._active_scope(stack[-1])
                     else:
-                        self.token_scope[i] = stack[-1]
+                        token_scope[i] = stack[-1]
                         stmt_start = i + 1
                         if closed.kind in ("type", "enum") and \
                                 self._type_ctx_stack and \
@@ -1735,7 +1751,7 @@ class _Parser(object):
                         else:
                             self._pending_type = None
                 else:
-                    self.token_scope[i] = self.global_scope
+                    token_scope[i] = self.global_scope
                 i += 1
                 continue
 
@@ -1743,10 +1759,10 @@ class _Parser(object):
                 # Access specifiers, case labels and goto labels are not
                 # declarations; start a fresh statement after them.
                 reset = False
-                if i > 0 and self._text(i - 1) in ("public", "private",
+                if i > 0 and tok_text[i - 1] in ("public", "private",
                                                     "protected"):
                     reset = True
-                elif any(self._text(k) in ("case", "default")
+                elif any(tok_text[k] in ("case", "default")
                          for k in range(stmt_start, i)):
                     reset = True
                 elif i == stmt_start + 1 and \
@@ -1754,7 +1770,7 @@ class _Parser(object):
                     reset = True
                 if reset:
                     stmt_start = i + 1
-                self.token_scope[i] = active
+                token_scope[i] = active
                 i += 1
                 continue
 
@@ -1766,15 +1782,15 @@ class _Parser(object):
                         self._parse_statement(stmt_start, i, active)
                 self._pending_type = None
                 stmt_start = i + 1
-                self.token_scope[i] = active
+                token_scope[i] = active
                 i += 1
                 continue
 
             if s in ("for", "if", "while", "switch") and \
-                    i + 1 < self.n and self._text(i + 1) == "(":
+                    i + 1 < n_tok and tok_text[i + 1] == "(":
                 self._parse_control(i, active)
 
-            self.token_scope[i] = active
+            token_scope[i] = active
             i += 1
 
         for sc in stack[1:]:
@@ -1799,8 +1815,8 @@ class _Parser(object):
         parent = self._active_scope(parent)
         header_start = stmt_start
         # Skip a leading template<...> clause and make its parameters visible.
-        if header_start + 1 < i and self._text(header_start) == "template" and \
-                self._text(header_start + 1) == "<":
+        if header_start + 1 < i and self._tok_text[header_start] == "template" and \
+                self._tok_text[header_start + 1] == "<":
             gt = self._find_angle_close(header_start + 1, i)
             if gt > 0:
                 self._parse_template_params(header_start + 2, gt, parent)
@@ -1810,11 +1826,11 @@ class _Parser(object):
         # namespace / extern "C" ---------------------------------------
         ns_idx = -1
         for j in header:
-            if self._text(j) == "namespace":
+            if self._tok_text[j] == "namespace":
                 ns_idx = j
         if ns_idx >= 0:
             name_idx = self._name_after_keyword(ns_idx, i)
-            name = self._text(name_idx) if name_idx >= 0 else ""
+            name = self._tok_text[name_idx] if name_idx >= 0 else ""
             scope = Scope("namespace", name, self.tokens[i].start,
                           self.tokens[i].end, parent)
             parent.children.append(scope)
@@ -1826,7 +1842,7 @@ class _Parser(object):
                                  tok.line, tok.col, True, target_scope=scope)
             return scope
 
-        if header and self._text(header[0]) == "extern" and \
+        if header and self._tok_text[header[0]] == "extern" and \
                 any(self.tokens[j].kind == "str" for j in header):
             scope = Scope("namespace", 'extern "C"',
                           self.tokens[i].start, self.tokens[i].end, parent)
@@ -1838,7 +1854,7 @@ class _Parser(object):
         type_idx = -1
         type_kw = None
         for j in header:
-            s = self._text(j)
+            s = self._tok_text[j]
             if s == "enum":
                 type_idx = j
                 type_kw = s
@@ -1848,10 +1864,10 @@ class _Parser(object):
                 type_kw = s
         if type_idx >= 0:
             name_idx = self._name_after_keyword(type_idx, i)
-            name = self._text(name_idx) if name_idx >= 0 else ""
+            name = self._tok_text[name_idx] if name_idx >= 0 else ""
             # Reject "struct Foo f() {" (a return type, not a definition).
             if name_idx >= 0 and name_idx + 1 < i:
-                after = self._text(name_idx + 1)
+                after = self._tok_text[name_idx + 1]
                 if after not in (":", "final", "{", ";"):
                     type_idx = -1
             if type_idx >= 0:
@@ -1870,12 +1886,12 @@ class _Parser(object):
                     # base classes
                     colon = -1
                     for j in range(name_idx + 1, i):
-                        if self._text(j) == ":":
+                        if self._tok_text[j] == ":":
                             colon = j
                             break
                     if colon >= 0:
                         for (a, b) in self._split_top_level(colon + 1, i, (",")):
-                            ids = [self._text(k) for k in range(a, b)
+                            ids = [self._tok_text[k] for k in range(a, b)
                                    if self.tokens[k].kind == "id"]
                             if ids:
                                 scope.base_types.append(ids[-1])
@@ -1915,16 +1931,16 @@ class _Parser(object):
             return scope
 
         # brace initialisation: keep the enclosing statement alive ------
-        prev = self._text(i - 1) if i > 0 else ""
+        prev = self._tok_text[i - 1] if i > 0 else ""
         initializer = prev in ("=", ",", "(", "[", "return", ":")
         if not initializer and header:
             # "Foo x{1, 2}" and nested braced initialisers.
-            if all(self._text(j) not in (";", "}", ")") for j in header) \
-                    and not any(self._text(j) in
+            if all(self._tok_text[j] not in (";", "}", ")") for j in header) \
+                    and not any(self._tok_text[j] in
                                 ("if", "for", "while", "switch", "else",
                                  "do", "try", "catch")
                                 for j in header):
-                if self._text(header[-1]) not in ("do", "else", "try"):
+                if self._tok_text[header[-1]] not in ("do", "else", "try"):
                     initializer = True
         if initializer:
             scope = Scope("initializer", "", self.tokens[i].start,
@@ -1948,14 +1964,14 @@ class _Parser(object):
         limit = brace
         depth = 0
         for k in range(start, brace):
-            s = self._text(k)
+            s = self._tok_text[k]
             if s in ("(", "[", "{"):
                 depth += 1
             elif s in (")", "]", "}"):
                 depth = max(0, depth - 1)
             elif s == ":" and depth == 0 and \
-                    (k == start or self._text(k - 1) != ":") and \
-                    (k + 1 >= brace or self._text(k + 1) != ":"):
+                    (k == start or self._tok_text[k - 1] != ":") and \
+                    (k + 1 >= brace or self._tok_text[k + 1] != ":"):
                 limit = k
                 break
         brace = limit
@@ -1963,9 +1979,9 @@ class _Parser(object):
             return None
 
         # lambda: [capture](params) { ... }
-        if brace - 1 >= start and self._text(brace - 1) == "]":
+        if brace - 1 >= start and self._tok_text[brace - 1] == "]":
             for j in range(brace - 2, start - 1, -1):
-                if self._text(j) == ")" and j in self.match and \
+                if self._tok_text[j] == ")" and j in self.match and \
                         self.match[j] >= start:
                     return {"name": "<lambda>", "name_idx": j,
                             "open": self.match[j], "close": j,
@@ -1975,7 +1991,7 @@ class _Parser(object):
                     "return_type": "", "is_ctor": False}
 
         for j in range(brace - 1, start - 1, -1):
-            if self._text(j) != ")" or j not in self.match:
+            if self._tok_text[j] != ")" or j not in self.match:
                 continue
             open_idx = self.match[j]
             if open_idx < start:
@@ -1983,7 +1999,7 @@ class _Parser(object):
             prev = open_idx - 1
             if prev < start:
                 continue
-            prev_s = self._text(prev)
+            prev_s = self._tok_text[prev]
             if prev_s in CONTROL_KEYWORDS or prev_s in (
                     "if", "for", "while", "switch", "catch", "return"):
                 continue
@@ -1991,13 +2007,13 @@ class _Parser(object):
             name = None
             name_idx = -1
             if prev_s == ")" and prev - 2 >= start and \
-                    self._text(prev - 1) == "(" and \
-                    self._text(prev - 2) == "operator":
+                    self._tok_text[prev - 1] == "(" and \
+                    self._tok_text[prev - 2] == "operator":
                 name = "operator()"
                 name_idx = prev - 2
             elif prev_s == "]" and prev - 2 >= start and \
-                    self._text(prev - 1) == "[" and \
-                    self._text(prev - 2) == "operator":
+                    self._tok_text[prev - 1] == "[" and \
+                    self._tok_text[prev - 2] == "operator":
                 name = "operator[]"
                 name_idx = prev - 2
             elif prev_s == "operator":
@@ -2012,15 +2028,15 @@ class _Parser(object):
                 k = prev
                 parts = []
                 while k >= start and self.tokens[k].kind == "op" and \
-                        self._text(k) in (
+                        self._tok_text[k] in (
                             "+", "-", "*", "/", "%", "^", "&", "|", "~",
                             "!", "=", "<", ">", "+=", "-=", "*=", "/=",
                             "%=", "^=", "&=", "|=", "<<", ">>", "==", "!=",
                             "<=", ">=", "&&", "||", "++", "--", ",", "->*",
                             "->"):
-                    parts.append(self._text(k))
+                    parts.append(self._tok_text[k])
                     k -= 1
-                if k >= start and self._text(k) == "operator":
+                if k >= start and self._tok_text[k] == "operator":
                     name = "operator" + "".join(reversed(parts))
                     name_idx = k
             if name is None:
@@ -2028,7 +2044,7 @@ class _Parser(object):
                     depth = 0
                     k2 = prev
                     while k2 >= start:
-                        s2 = self._text(k2)
+                        s2 = self._tok_text[k2]
                         if s2 == ">":
                             depth += 1
                         elif s2 == ">>":
@@ -2041,15 +2057,15 @@ class _Parser(object):
                     if k2 <= start:
                         continue
                     name_idx = k2 - 1
-                    name = self._text(name_idx)
+                    name = self._tok_text[name_idx]
                 elif prev_s == "~" and prev - 1 >= start:
                     name_idx = prev - 1
-                    name = "~" + self._text(name_idx)
+                    name = "~" + self._tok_text[name_idx]
                 elif self.tokens[prev].kind == "id":
                     name_idx = prev
                     name = prev_s
                     if prev - 1 >= start and \
-                            self._text(prev - 1) == "operator":
+                            self._tok_text[prev - 1] == "operator":
                         name = "operator " + name
                         name_idx = prev - 1
                 else:
@@ -2058,7 +2074,7 @@ class _Parser(object):
             # A semicolon between ')' and '{' means this brace is not a body.
             bad = False
             for k in range(j + 1, brace):
-                if self._text(k) == ";":
+                if self._tok_text[k] == ";":
                     bad = True
                     break
             if bad:
@@ -2067,7 +2083,7 @@ class _Parser(object):
             # Return type: everything before the name, without specifiers.
             ret_parts = []
             for k in range(start, name_idx):
-                s = self._text(k)
+                s = self._tok_text[k]
                 if s in ("template", "inline", "static", "constexpr",
                          "consteval", "constinit", "virtual", "explicit",
                          "friend", "extern"):
@@ -2103,18 +2119,18 @@ class _Parser(object):
         # Strip attributes and a default value.
         if start >= end:
             return None
-        while start + 1 < end and self._text(start) == "[" and \
-                self._text(start + 1) == "[":
+        while start + 1 < end and self._tok_text[start] == "[" and \
+                self._tok_text[start + 1] == "[":
             depth = 0
             k = start
             while k < end:
-                if self._text(k) == "[" and k + 1 < end and \
-                        self._text(k + 1) == "[":
+                if self._tok_text[k] == "[" and k + 1 < end and \
+                        self._tok_text[k + 1] == "[":
                     depth += 1
                     k += 2
                     continue
-                if self._text(k) == "]" and k + 1 < end and \
-                        self._text(k + 1) == "]":
+                if self._tok_text[k] == "]" and k + 1 < end and \
+                        self._tok_text[k + 1] == "]":
                     depth -= 1
                     k += 2
                     if depth == 0:
@@ -2135,17 +2151,17 @@ class _Parser(object):
             tok = self.tokens[k]
             if tok.kind != "id":
                 continue
-            word = self._text(k)
+            word = self._tok_text[k]
             if word in self.type_names or word in KNOWN_TYPES:
                 continue
             name_idx = k
             break
         if name_idx < 0:
             return None
-        name = self._text(name_idx)
+        name = self._tok_text[name_idx]
         if name in KEYWORDS or name in self.type_names:
             return None
-        type_parts = [self._text(k) for k in range(start, name_idx)]
+        type_parts = [self._tok_text[k] for k in range(start, name_idx)]
         type_text = " ".join(type_parts).strip()
         tok = self.tokens[name_idx]
         return Symbol(name, "parameter", type_text,
@@ -2160,17 +2176,17 @@ class _Parser(object):
         scope = self._active_scope(scope)
 
         # Attributes: [[...]]
-        while start + 1 < end and self._text(start) == "[" and \
-                self._text(start + 1) == "[":
+        while start + 1 < end and self._tok_text[start] == "[" and \
+                self._tok_text[start + 1] == "[":
             k = start + 2
             depth = 1
             while k < end and depth > 0:
-                if self._text(k) == "[" and k + 1 < end and \
-                        self._text(k + 1) == "[":
+                if self._tok_text[k] == "[" and k + 1 < end and \
+                        self._tok_text[k + 1] == "[":
                     depth += 1
                     k += 2
-                elif self._text(k) == "]" and k + 1 < end and \
-                        self._text(k + 1) == "]":
+                elif self._tok_text[k] == "]" and k + 1 < end and \
+                        self._tok_text[k + 1] == "]":
                     depth -= 1
                     k += 2
                 else:
@@ -2179,21 +2195,21 @@ class _Parser(object):
         if start >= end:
             return
 
-        first = self._text(start)
+        first = self._tok_text[start]
 
         # template <...> prefix
         if first == "template" and start + 1 < end and \
-                self._text(start + 1) == "<":
+                self._tok_text[start + 1] == "<":
             gt = self._find_angle_close(start + 1, end)
             if gt > 0:
                 self._parse_template_params(start + 2, gt, scope)
                 start = gt + 1
                 if start >= end:
                     return
-                first = self._text(start)
+                first = self._tok_text[start]
 
         if first in ("public", "private", "protected") and \
-                (start + 1 >= end or self._text(start + 1) == ":"):
+                (start + 1 >= end or self._tok_text[start + 1] == ":"):
             return
         if first in ("static_assert", "asm", "__attribute__", "friend"):
             if first == "friend":
@@ -2211,7 +2227,7 @@ class _Parser(object):
         if first in ("class", "struct", "union", "enum"):
             name_idx = self._name_after_keyword(start, end)
             if name_idx >= 0:
-                name = self._text(name_idx)
+                name = self._tok_text[name_idx]
                 tok = self.tokens[name_idx]
                 self.type_names.add(name)
                 self._add_symbol(scope, name, "type", first,
@@ -2224,7 +2240,7 @@ class _Parser(object):
         self._parse_variable(start, end, scope)
 
     def _parse_using(self, start, end, scope):
-        texts = [self._text(k) for k in range(start, end)]
+        texts = [self._tok_text[k] for k in range(start, end)]
         if len(texts) >= 3 and texts[1] == "namespace":
             if texts[2] == "std":
                 self.using_std = True
@@ -2263,8 +2279,8 @@ class _Parser(object):
                 break
         if name_idx < 0:
             return
-        name = self._text(name_idx)
-        type_text = " ".join(self._text(k) for k in range(start + 1, name_idx))
+        name = self._tok_text[name_idx]
+        type_text = " ".join(self._tok_text[k] for k in range(start + 1, name_idx))
         tok = self.tokens[name_idx]
         self.type_names.add(name)
         self._add_symbol(scope, name, "alias", type_text,
@@ -2272,7 +2288,7 @@ class _Parser(object):
                          tok.start, tok.line, tok.col, False)
 
     def _parse_namespace_alias(self, start, end, scope):
-        texts = [self._text(k) for k in range(start, end)]
+        texts = [self._tok_text[k] for k in range(start, end)]
         if len(texts) >= 4 and texts[2] == "=":
             name = texts[1]
             type_text = " ".join(texts[3:])
@@ -2284,7 +2300,7 @@ class _Parser(object):
     def _parse_function_prototype(self, start, end, scope):
         open_idx = -1
         for k in range(end - 1, start - 1, -1):
-            if self._text(k) == "(" and k in self.match and \
+            if self._tok_text[k] == "(" and k in self.match and \
                     self.match[k] < end:
                 open_idx = k
                 break
@@ -2294,7 +2310,7 @@ class _Parser(object):
         prev = open_idx - 1
         if prev < start:
             return False
-        prev_s = self._text(prev)
+        prev_s = self._tok_text[prev]
         if prev_s in CONTROL_KEYWORDS or prev_s in (
                 "if", "for", "while", "switch", "catch", "return", "new",
                 "delete"):
@@ -2305,7 +2321,7 @@ class _Parser(object):
             depth = 0
             k = prev
             while k >= start:
-                s = self._text(k)
+                s = self._tok_text[k]
                 if s == ">":
                     depth += 1
                 elif s == ">>":
@@ -2318,14 +2334,14 @@ class _Parser(object):
             if k <= start:
                 return False
             name_idx = k - 1
-            name = self._text(name_idx)
+            name = self._tok_text[name_idx]
         if self.tokens[name_idx].kind not in ("id",):
             return False
         if name in KEYWORDS or name in CONTROL_KEYWORDS:
             return False
         ret_parts = []
         for k in range(start, name_idx):
-            s = self._text(k)
+            s = self._tok_text[k]
             if s in ("inline", "static", "constexpr", "consteval",
                      "constinit", "virtual", "explicit", "friend", "extern",
                      "template"):
@@ -2338,7 +2354,7 @@ class _Parser(object):
             return False
         # Distinguish "vector<int> v(10);" from a real prototype.
         if not is_ctor and ret:
-            args = [self._text(k) for k in range(open_idx + 1, close_idx)]
+            args = [self._tok_text[k] for k in range(open_idx + 1, close_idx)]
             looks_like_params = bool(args) and any(
                 a in TYPE_KEYWORDS or a in DECL_SPECIFIERS or
                 a in self.type_names or a in self.macro_names
@@ -2366,17 +2382,17 @@ class _Parser(object):
     def _parse_variable(self, start, end, scope):
         if start >= end:
             return
-        texts = [self._text(k) for k in range(start, end)]
+        texts = [self._tok_text[k] for k in range(start, end)]
         # Strip leading declaration specifiers to find the base type.
         type_start = start
         while type_start < end and texts[type_start - start] in DECL_SPECIFIERS:
             type_start += 1
         if type_start >= end:
             return
-        first = self._text(type_start)
+        first = self._tok_text[type_start]
         first_tok = self.tokens[type_start]
         qualified = (type_start + 1 < end and
-                     self._text(type_start + 1) == "::")
+                     self._tok_text[type_start + 1] == "::")
         if first == "std" or qualified:
             pass
         elif first in TYPE_KEYWORDS or first in KNOWN_TYPES or \
@@ -2391,12 +2407,12 @@ class _Parser(object):
             macro = self._active_macro(first, first_tok.start)
             candidate_end = type_start + 1
             call_form = False
-            if candidate_end < end and self._text(candidate_end) == "<":
+            if candidate_end < end and self._tok_text[candidate_end] == "<":
                 close = self._find_angle_close(candidate_end, end)
                 if close > 0:
                     candidate_end = close + 1
             elif candidate_end < end and macro.is_function and \
-                    self._text(candidate_end) == "(":
+                    self._tok_text[candidate_end] == "(":
                 # True call form: ``VEC(int) v;`` -- extend the candidate to
                 # the balanced closing paren so resolve_type can instantiate.
                 close = self.match.get(candidate_end)
@@ -2415,7 +2431,7 @@ class _Parser(object):
                 has_declarator = False
                 for k in range(candidate_end, end):
                     if self.tokens[k].kind == "id" and \
-                            self._text(k) not in KEYWORDS:
+                            self._tok_text[k] not in KEYWORDS:
                         has_declarator = True
                         break
                 if not has_declarator:
@@ -2426,7 +2442,7 @@ class _Parser(object):
             return
         # Obvious expression statements are not declarations.
         if type_start + 1 < end:
-            second = self._text(type_start + 1)
+            second = self._tok_text[type_start + 1]
             if first_tok.kind == "id" and second in ("=", "(", "[", ",", ";"):
                 # A function-like macro's own argument list belongs to the
                 # type: `VEC(int) v;` legitimately starts with '('.
@@ -2440,10 +2456,10 @@ class _Parser(object):
         # Structured binding: auto [a, b] = ...
         if first == "auto":
             for k in range(type_start + 1, end):
-                if self._text(k) == "[" and k in self.match:
+                if self._tok_text[k] == "[" and k in self.match:
                     close = self.match[k]
                     for (a, b) in self._split_top_level(k + 1, close, (",")):
-                        ids = [self._text(j) for j in range(a, b)
+                        ids = [self._tok_text[j] for j in range(a, b)
                                if self.tokens[j].kind == "id"]
                         if ids:
                             name = ids[0]
@@ -2472,16 +2488,16 @@ class _Parser(object):
             for k in range(seg_start + 1, cut - 1):
                 if k + 2 >= cut:
                     break
-                if self._text(k) == "(" and self._text(k + 1) == "*" and \
+                if self._tok_text[k] == "(" and self._tok_text[k + 1] == "*" and \
                         self.tokens[k + 2].kind == "id":
                     name_idx = k + 2
                     break
             if name_idx < 0:
                 # "vector<int> v(10);" -> the declarator ends at '('.
                 for k in range(seg_start, cut):
-                    if self._text(k) == "(" and \
+                    if self._tok_text[k] == "(" and \
                             self._top_level_at(seg_start, k):
-                        if k + 1 < cut and self._text(k + 1) == "*":
+                        if k + 1 < cut and self._tok_text[k + 1] == "*":
                             continue
                         if k == type_start + 1 and fn_macro is not None and \
                                 fn_macro.is_function:
@@ -2493,7 +2509,7 @@ class _Parser(object):
                     tok = self.tokens[k]
                     if tok.kind != "id":
                         continue
-                    word = self._text(k)
+                    word = self._tok_text[k]
                     if word in self.type_names or word in KNOWN_TYPES or \
                             word in KEYWORDS:
                         continue
@@ -2505,10 +2521,10 @@ class _Parser(object):
                     break
             if name_idx < 0:
                 continue
-            name = self._text(name_idx)
+            name = self._tok_text[name_idx]
             if not name or name in KEYWORDS:
                 continue
-            type_parts = [self._text(k) for k in range(seg_start, name_idx)]
+            type_parts = [self._tok_text[k] for k in range(seg_start, name_idx)]
             if a > type_start and base_type:
                 type_parts.insert(0, base_type)
             type_text = " ".join(type_parts).strip()
@@ -2533,15 +2549,15 @@ class _Parser(object):
         """Array dimensions declared after ``name_idx`` (up to ``cut``)."""
         array_size = None
         array_sizes = None
-        if name_idx + 1 < cut and self._text(name_idx + 1) == "[":
+        if name_idx + 1 < cut and self._tok_text[name_idx + 1] == "[":
             sizes = []
             bracket_pos = name_idx + 1
-            while bracket_pos < cut and self._text(bracket_pos) == "[":
+            while bracket_pos < cut and self._tok_text[bracket_pos] == "[":
                 close_bracket = self.match.get(bracket_pos)
                 if close_bracket is None or close_bracket >= cut:
                     break
                 size_expr = "".join(
-                    self._text(k)
+                    self._tok_text[k]
                     for k in range(bracket_pos + 1, close_bracket)).strip()
                 size_val = _parse_int_literal(size_expr)
                 if size_val is None:
@@ -2583,18 +2599,18 @@ class _Parser(object):
         type_scope, header_start = info
         scope = self._active_scope(scope)
         if header_start < len(self.tokens) and \
-                self._text(header_start) == "typedef":
+                self._tok_text[header_start] == "typedef":
             # `typedef struct { ... } P;`: the trailing name becomes the
             # type name and resolves to the anonymous type scope.
             name_idx = -1
             for k in range(end - 1, start - 1, -1):
                 if self.tokens[k].kind == "id" and \
-                        self._text(k) not in KEYWORDS:
+                        self._tok_text[k] not in KEYWORDS:
                     name_idx = k
                     break
             if name_idx < 0:
                 return
-            name = self._text(name_idx)
+            name = self._tok_text[name_idx]
             tok = self.tokens[name_idx]
             self.type_names.add(name)
             self._add_symbol(scope, name, "type", "typedef",
@@ -2616,14 +2632,14 @@ class _Parser(object):
                 continue
             # Function declarators (`struct P make();`) are left to the
             # normal prototype path instead of being typed as variables.
-            if any(self._text(k) == "(" for k in range(a, cut)):
+            if any(self._tok_text[k] == "(" for k in range(a, cut)):
                 continue
             name_idx = -1
             for k in range(cut - 1, a - 1, -1):
                 tok = self.tokens[k]
                 if tok.kind != "id":
                     continue
-                word = self._text(k)
+                word = self._tok_text[k]
                 if word in self.type_names or word in KEYWORDS:
                     continue
                 if self._inside_brackets(k, a, cut):
@@ -2632,7 +2648,7 @@ class _Parser(object):
                 break
             if name_idx < 0:
                 continue
-            name = self._text(name_idx)
+            name = self._tok_text[name_idx]
             array_size, array_sizes = self._decl_array_info(name_idx, cut)
             tok = self.tokens[name_idx]
             self._add_symbol(
@@ -2643,28 +2659,28 @@ class _Parser(object):
                 array_size=array_size, array_sizes=array_sizes)
 
     def _parse_control(self, i, scope):
-        if i + 1 >= self.n or self._text(i + 1) != "(":
+        if i + 1 >= self.n or self._tok_text[i + 1] != "(":
             return
         open_idx = i + 1
         close_idx = self.match.get(open_idx, -1)
         if close_idx < 0:
             return
-        kw = self._text(i)
+        kw = self._tok_text[i]
         if kw == "for":
             semis = [k for k in range(open_idx + 1, close_idx)
-                     if self._text(k) == ";" and
+                     if self._tok_text[k] == ";" and
                      self._top_level_at(open_idx + 1, k)]
             if semis:
                 self._parse_variable(open_idx + 1, semis[0], scope)
             else:
                 colons = [k for k in range(open_idx + 1, close_idx)
-                          if self._text(k) == ":" and
+                          if self._tok_text[k] == ":" and
                           self._top_level_at(open_idx + 1, k)]
                 if colons:
                     self._parse_variable(open_idx + 1, colons[0], scope)
         elif kw in ("if", "while", "switch"):
             for k in range(open_idx + 1, close_idx):
-                if self._text(k) == ";" and self._top_level_at(open_idx + 1, k):
+                if self._tok_text[k] == ";" and self._top_level_at(open_idx + 1, k):
                     self._parse_variable(open_idx + 1, k, scope)
                     return
 
@@ -2673,7 +2689,7 @@ class _Parser(object):
         # "i < n" is a comparison, not a template argument list.
         paren = bracket = brace = 0
         for k in range(start, target):
-            s = self._text(k)
+            s = self._tok_text[k]
             if s == "(":
                 paren += 1
             elif s == ")":
@@ -2690,11 +2706,11 @@ class _Parser(object):
 
     def _parse_template_params(self, start, end, scope):
         for (a, b) in self._split_top_level(start, end, (",")):
-            ids = [(k, self._text(k)) for k in range(a, b)
+            ids = [(k, self._tok_text[k]) for k in range(a, b)
                    if self.tokens[k].kind == "id"]
             if not ids:
                 continue
-            is_type = any(self._text(k) in ("typename", "class")
+            is_type = any(self._tok_text[k] in ("typename", "class")
                           for k in range(a, b))
             name_idx, name = ids[-1]
             tok = self.tokens[name_idx]
@@ -2716,7 +2732,7 @@ class _Parser(object):
             tok = self.tokens[a]
             if tok.kind != "id":
                 continue
-            name = self._text(a)
+            name = self._tok_text[a]
             self._add_symbol(scope, name, "enumerator", scope.name,
                              scope.name + "::" + name, tok.start, tok.start,
                              tok.line, tok.col, True)
@@ -3135,6 +3151,10 @@ _LEGACY_FALLBACK_THROTTLE_MS = 400.0
 # at or before the edit boundary is what a resume needs.
 _CHECKPOINT_EVERY = 4096
 
+# Snapshot claiming must be atomic across threads: UI engine and background
+# prewarm engine may share an Analysis published through the text cache.
+_CP_CLAIM_LOCK = threading.Lock()
+
 
 def _macro_interval_active(events, name, offset):
     """True when some define interval of ``name`` covers ``offset``.
@@ -3156,6 +3176,7 @@ class FastEngine(object):
 
     def __init__(self, cache_limit=16):
         self.cache_limit = cache_limit
+        self._lock = threading.RLock()
         self._cache = {}
         self._order = []
         # Secondary cache keyed by (length, hash) of the text.  Completion
@@ -3208,6 +3229,10 @@ class FastEngine(object):
         return len(self._cache)
 
     def _store(self, key, analysis):
+        with self._lock:
+            self._store_locked(key, analysis)
+
+    def _store_locked(self, key, analysis):
         if key in self._cache:
             try:
                 self._order.remove(key)
@@ -3240,6 +3265,10 @@ class FastEngine(object):
         return (len(text), hash(text))
 
     def analyze(self, text, cache_key=None, version=None):
+        with self._lock:
+            return self._analyze_locked(text, cache_key, version)
+
+    def _analyze_locked(self, text, cache_key=None, version=None):
         # Text-content cache first: completion and diagnostics analyse the
         # same buffer with unrelated cache_key/version values.  Reuse the
         # latest analysis whenever the text is byte-for-byte identical.
@@ -3268,7 +3297,7 @@ class FastEngine(object):
         self._store_text(sig, analysis)
         return analysis
 
-    def _full(self, text, key, version, capture_at=None):
+    def _full(self, text, key, version, capture_at=None, capture_every=_CHECKPOINT_EVERY):
         t0 = time.perf_counter()
         starts = _line_starts(text)
         states = [_NORMAL_STATE] * (len(starts) + 1)
@@ -3286,8 +3315,7 @@ class FastEngine(object):
         # Capture a snapshot at the end of the stream: the next keystroke
         # can then resume from the tail instead of re-parsing the buffer
         # (verified against the new token stream before it is trusted).
-        parser.build(capture_at=len(tokens),
-                     capture_every=_CHECKPOINT_EVERY)
+        parser.build(capture_at=len(tokens), capture_every=capture_every)
         t2 = time.perf_counter()
         a = Analysis()
         a.text = text
@@ -3405,8 +3433,8 @@ class FastEngine(object):
         kept_comments = [r for r in old.comment_ranges
                          if r[1] <= rewind_offset]
         states = [_NORMAL_STATE] * (len(new_starts) + 1)
-        for k in range(0, min(rewind, len(old.line_states))):
-            states[k] = old.line_states[k]
+        _lim = min(rewind, len(old.line_states))
+        states[:_lim] = old.line_states[:_lim]
 
         new_comments = []
         new_tokens, new_diags, new_comments = _lex(
@@ -3466,34 +3494,31 @@ class FastEngine(object):
             candidates.append(single)
         resume_cp = None
         best = -1
-        for cp in candidates:
-            if cp is None or cp.get("used"):
-                continue
-            idx = cp["index"]
-            if idx <= kept_count:
-                if idx > best:
-                    best = idx
-                    resume_cp = cp
-            elif idx <= len(tokens) and \
-                    old_token_starts[:idx] == token_starts[:idx] and \
-                    getattr(old, "tok_text", None) is not None and \
-                    old.tok_text[:idx] == tok_text[:idx]:
-                if idx > best:
-                    best = idx
-                    resume_cp = cp
+        with _CP_CLAIM_LOCK:
+            for cp in candidates:
+                if cp is None or cp.get("used"):
+                    continue
+                idx = cp["index"]
+                if idx <= kept_count:
+                    if idx > best:
+                        best = idx
+                        resume_cp = cp
+                elif idx <= len(tokens) and \
+                        old_token_starts[:idx] == token_starts[:idx] and \
+                        getattr(old, "tok_text", None) is not None and \
+                        old.tok_text[:idx] == tok_text[:idx]:
+                    if idx > best:
+                        best = idx
+                        resume_cp = cp
+            if resume_cp is not None:
+                resume_cp["used"] = True
         if resume_cp is not None:
-            # A checkpoint is a one-shot snapshot: resuming mutates the
-            # open scopes it hands to the parser, so a second consumer
-            # (e.g. the completion and instant-check paths sharing one
-            # Analysis) must fall back to a full parse instead.
-            resume_cp["used"] = True
             parser, stack, stmt_start, paren_depth, resume_at = \
                 _Parser.from_checkpoint(text, tokens, new_starts, resume_cp,
                                         match=bracket_match,
                                         tok_text=tok_text)
             parser.build_from(resume_at, stack, stmt_start, paren_depth,
-                              capture_at=kept_count,
-                              capture_every=_CHECKPOINT_EVERY)
+                              capture_at=kept_count)
         else:
             parser = _Parser(text, tokens, new_starts, match=bracket_match)
             parser.build(capture_at=kept_count,
@@ -4475,6 +4500,33 @@ _ENGINE = FastEngine()
 
 def engine():
     return _ENGINE
+
+
+def is_warm(text):
+    """True if ``text`` (exact content) already has an Analysis in cache.
+
+    A hit means the next ``complete()`` for identical text avoids parsing.
+    """
+    with _ENGINE._lock:
+        cached = _ENGINE._text_cache.get(_ENGINE._text_sig(text))
+        return cached is not None and (cached.text is text or cached.text == text)
+
+
+_PRE_ENGINE = FastEngine()
+
+
+def prewarm(text):
+    """Analyse ``text`` incrementally on a worker-owned engine in the caller's
+    (background) thread and publish the result into the shared text cache.
+
+    The worker keeps its own incremental chain for subsequent prewarms; parser
+    snapshots are one-shot and claimed under ``_CP_CLAIM_LOCK``, so sharing an
+    ``Analysis`` between the two chains cannot corrupt a snapshot.
+    """
+    a = _PRE_ENGINE.analyze(text, cache_key=("prewarm",), version=None)
+    with _ENGINE._lock:
+        _ENGINE._store_text(_ENGINE._text_sig(text), a)
+    return True
 
 
 def analyze(text, cache_key=None, version=None):

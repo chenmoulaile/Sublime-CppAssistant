@@ -55,7 +55,7 @@ from .cppassistant_core.ca_stdlib_data import (  # noqa: E402
 
 # 插件版本（单一事实来源）。doctor 用它报告"当前实际加载的代码版本"，
 # 与 messages.json 的最高版本键、CHANGELOG 保持一致；发版时同步 bump。
-PLUGIN_VERSION = "2.6.0"
+PLUGIN_VERSION = "2.7.0"
 
 
 def _hidden_window_startupinfo():
@@ -184,7 +184,7 @@ def plugin_unloaded():
     _unloading.set()
     # 取消全部防抖 / TTL 定时器（含 clangd 诊断去抖与状态栏中间态定时器）
     for timers in (_lint_timers, _basic_timers, _sig_timers, _status_timers,
-                   _clangd_sync_timers, _CLANGD_DIAG_TIMERS):
+                   _clangd_sync_timers, _CLANGD_DIAG_TIMERS, _prewarm_timers):
         for t in list(timers.values()):
             try:
                 t.cancel()
@@ -388,6 +388,79 @@ def _update_status_hint(view):
             _erase_status(view)
     except Exception as e:
         _log_error("status hint", e)
+
+
+# ---- 后台预热分析（让补全在按键间隙预先把解析做好，弹窗直接命中缓存） ----
+_prewarm_timers = {}
+_prewarm_lock = threading.Lock()
+_prewarm_state = {"busy": False, "pending": None}
+
+
+def _start_prewarm(text):
+    """单飞后台预热：同一时刻最多一个预热任务，避免和打字抢 CPU。"""
+    with _prewarm_lock:
+        if _prewarm_state["busy"]:
+            _prewarm_state["pending"] = text
+            return
+        _prewarm_state["busy"] = True
+
+    def work():
+        try:
+            ca_fast.prewarm(text)
+        except Exception as e:
+            _log_error("prewarm worker", e)
+        finally:
+            with _prewarm_lock:
+                _prewarm_state["busy"] = False
+                nxt = _prewarm_state["pending"]
+                _prewarm_state["pending"] = None
+            if nxt is not None and not _unloading.is_set():
+                _start_prewarm(nxt)
+
+    t = threading.Thread(target=work)
+    t.daemon = True
+    t.start()
+
+
+def _prewarm_read(view, bid):
+    """主线程读文本（view.substr 只在主线程安全），交给后台解析。"""
+    try:
+        _prewarm_timers.pop(bid, None)
+        if not view.is_valid() or _unloading.is_set():
+            return
+        if not _s("prewarm_analysis", True):
+            return
+        size = view.size()
+        if size > 400000:
+            return
+        text = view.substr(sublime.Region(0, size))
+        if ca_fast.is_warm(text):
+            return
+        _start_prewarm(text)
+    except Exception as e:
+        _log_error("prewarm read", e)
+
+
+def _schedule_prewarm(view):
+    """修改/打开/切换后延迟调度一次后台预热（防抖，连续打字时不启动）。"""
+    try:
+        if not _s("prewarm_analysis", True) or not _s("enable_completions", True):
+            return
+        if not _is_cpp(view):
+            return
+        if view.size() > 400000:
+            return
+        bid = view.buffer_id()
+        old = _prewarm_timers.pop(bid, None)
+        if old is not None:
+            old.cancel()
+        t = threading.Timer(0.05,
+                            lambda: _post(lambda: _prewarm_read(view, bid)))
+        t.daemon = True
+        t.start()
+        _prewarm_timers[bid] = t
+    except Exception as e:
+        _log_error("prewarm schedule", e)
 
 
 def _schedule_status_hint(view):
@@ -1830,6 +1903,7 @@ class CaEventListener(sublime_plugin.EventListener):
     # ---- 语法检查触发 ----
     def on_load_async(self, view):
         self._maybe_lint(view)
+        _schedule_prewarm(view)
         # clangd 预热：延迟 300ms，等编辑器把文件展示稳定后推送全文
         _post(lambda: _if_valid(view, lambda: _warm_clangd_document(view)),
               300)
@@ -1842,6 +1916,7 @@ class CaEventListener(sublime_plugin.EventListener):
                                     lambda: _warm_clangd_document(view)),
                   50)
         _schedule_status_hint(view)
+        _schedule_prewarm(view)
 
     # ---- 状态栏：调用签名 / 补全来源 ----
     def on_selection_modified_async(self, view):
@@ -1989,6 +2064,7 @@ class CaEventListener(sublime_plugin.EventListener):
     def on_modified_async(self, view):
         self._maybe_lint(view, debounce=True)
         self._maybe_signature_help(view)
+        _schedule_prewarm(view)
 
     # ---- hover 悬停（诊断消息 + clangd 文档）----
     def on_hover(self, view, point, hover_zone):
@@ -2125,6 +2201,9 @@ class CaEventListener(sublime_plugin.EventListener):
             if t is not None:
                 t.cancel()
         bid = view.buffer_id()
+        _pt = _prewarm_timers.pop(bid, None)
+        if _pt is not None:
+            _pt.cancel()
         _last_completion_source.pop(vid, None)
         _last_completion_source.pop(bid, None)
         proc = _lint_procs.pop(vid, None)

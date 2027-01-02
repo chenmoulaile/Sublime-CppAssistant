@@ -3,6 +3,36 @@
 All notable changes to CppAssistant are documented here. The project follows
 semantic versioning; Package Control installs the newest tag.
 
+## v2.7.0 — 2027-01-02
+
+### Performance
+
+- **Background analysis prewarming (`prewarm_analysis`, default `true`).**
+  After each edit / tab activation / load, a 50ms debounce schedules a
+  single-flight background pre-parse (at most one worker at a time, with at
+  most one queued). The worker uses its own `FastEngine` incremental chain
+  and publishes into `_ENGINE`'s content-addressed text cache, so a
+  completion requested shortly afterwards is a pure cache hit instead of a
+  blocking parse on the UI thread. Parser snapshots are one-shot and claimed
+  under a new global lock (`_CP_CLAIM_LOCK`), and `FastEngine.analyze` is
+  serialised by a per-engine `RLock`, so cross-thread sharing cannot corrupt
+  a snapshot. Previews are read on the main thread (`view.substr`) and
+  buffers over 400KB are skipped. Cancelled on `on_close` / `plugin_unloaded`.
+- Simulated typing on a 50KB source, per-keystroke `complete()` latency
+  (median / p90, inter-key interval 120ms): middle-of-file 55ms / 111ms ->
+  ~1.6ms / ~58ms; end-of-file 11ms / 67ms -> ~2ms / ~60ms. Candidates matched
+  fresh full-parse completions on all 216 sampled keystrokes.
+- **Lexer/parser micro-optimisations:** identifier and number runs matched
+  by precompiled regexes (with exact fallback loops for non-ASCII/exponent
+  edge cases); `self._text()` inlined; `_build` reuses `tok_text`/`tokens`
+  locals and inlines the non-initializer scope check; incremental resume no
+  longer records interval snapshots (skipping redundant deep clones).
+
+### Changed
+
+- New setting `prewarm_analysis` (bool, default `true`), documented in
+  `CppAssistant.sublime-settings` and both READMEs.
+
 ## v2.6.0 — 2027-01-02
 
 ### Added

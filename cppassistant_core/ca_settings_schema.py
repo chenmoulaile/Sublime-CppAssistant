@@ -56,6 +56,10 @@ SCHEMA = {
         True, "bool",
         u"Master switch for smart completions.",
         u"智能补全总开关。"),
+    "prewarm_analysis": _entry(
+        True, "bool",
+        u"Pre-analyze the buffer in a background thread between keystrokes so completion hits cache instead of blocking on parsing.",
+        u"按键间隙在后台预解析当前文件，让补全弹窗直接命中缓存、不卡在解析上。"),
     "completion_engine": _entry(
         "builtin", "str",
         u"Completion engine: builtin / auto / clangd.",

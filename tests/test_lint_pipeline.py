@@ -912,5 +912,45 @@ class InlineDiagnosticsTests(unittest.TestCase):
         self.assertTrue(regs)
         self.assertGreater(regs[0].end() - regs[0].begin(), 1)
 
+
+class PrewarmScheduleTests(unittest.TestCase):
+    """宿主侧后台预热的设置开关与防抖定时器。"""
+
+    @classmethod
+    def setUpClass(cls):
+        LintPipelineTests.setUpClass()
+        cls.m = LintPipelineTests.m
+
+    @classmethod
+    def tearDownClass(cls):
+        LintPipelineTests.tearDownClass()
+
+    def setUp(self):
+        LintPipelineTests.setUp(self)
+        self.m = self.__class__.m
+        self.settings = sys.modules["sublime"].load_settings(None)
+        self.m._prewarm_timers.clear()
+
+    def tearDown(self):
+        self.m._prewarm_timers.clear()
+        self.settings._data.pop("prewarm_analysis", None)
+        LintPipelineTests.tearDown(self)
+
+    def test_disabled_setting_skips_scheduling(self):
+        self.settings.set("prewarm_analysis", False)
+        view = _FakeView("int main() { return 0; }\n")
+        self.m._schedule_prewarm(view)
+        self.assertEqual(self.m._prewarm_timers, {})
+
+    def test_enabled_setting_schedules_and_replaces_previous(self):
+        self.settings.set("prewarm_analysis", True)
+        view = _FakeView("int main() { return 0; }\n")
+        with mock.patch.object(self.m.threading, 'Timer', _FakeTimer):
+            self.m._schedule_prewarm(view)
+            self.assertEqual(len(self.m._prewarm_timers), 1)
+            t1 = _FakeTimer.live[-1]
+            self.m._schedule_prewarm(view)
+            self.assertTrue(t1.cancelled, 'previous debounce timer cancelled')
+
 if __name__ == "__main__":
     unittest.main()

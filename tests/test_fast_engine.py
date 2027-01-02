@@ -1290,6 +1290,39 @@ class HotPathReuseTests(unittest.TestCase):
         self.assertTrue(any(d["trigger"] == "rev2" for d in items2))
 
 
+
+class PrewarmCacheTests(unittest.TestCase):
+    """Background prewarm must be a pure cache fill: identical results."""
+
+    def test_prewarm_fills_cache_and_avoids_reparse(self):
+        from cppassistant_core import ca_fast as cf
+        text = 'struct S { int a; };\n' + \
+            '\n'.join('int var_%d = %d;' % (i, i) for i in range(60)) + \
+            '\nS s;\n'
+        self.assertFalse(cf.is_warm(text))
+        self.assertTrue(cf.prewarm(text))
+        self.assertTrue(cf.is_warm(text))
+        eng = cf.engine()
+        before = eng.stats['analyses']
+        got = eng.complete(text, len(text), prefix='', cache_key=('pw', 1),
+                           version=99)
+        self.assertEqual(eng.stats['analyses'], before,
+                         'prewarmed text must hit cache, not re-analyse')
+        self.assertIsInstance(got, list)
+
+    def test_prewarm_results_match_fresh_complete(self):
+        from cppassistant_core import ca_fast as cf
+        text = 'std::vector<int> items;\nvoid f() {\n    items\n}\n'
+        cf.prewarm(text)
+        eng = cf.engine()
+        off = text.index('items\n}') + 6
+        got = eng.complete(text, off, prefix='',
+                           cache_key=('pw2', 1), version=1)
+        fresh = cf.FastEngine().complete(text, off, prefix='',
+                                         cache_key=('fr', 1), version=1)
+        self.assertEqual(sorted(d['trigger'] for d in got),
+                         sorted(d['trigger'] for d in fresh))
+
 if __name__ == "__main__":
     unittest.main()
 

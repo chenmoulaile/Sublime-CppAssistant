@@ -4,6 +4,9 @@
     // and adds the `std::` prefix when needed. / 并在需要时自动添加 `std::` 前缀
     // Reference point (LSP-clangd): a built-in cache keeps responses < 5ms. / 参考 LSP-clangd：内置缓存使响应 < 5ms
     "enable_completions": true,
+    // Pre-analyze between keystrokes on a background thread so completions hit cache. / 按键间隙后台预解析，补全直接命中缓存。
+    // true (default) parse in background after 50ms idle; completion never waits on parse when already warm. / true（默认）空闲 50ms 后台解析。
+    "prewarm_analysis": true,
     // Completion engine: / 补全引擎（三选一）：
     //   builtin (default) Pure Python: FastEngine + built-in STL database /
     //           builtin（默认）纯 Python：FastEngine + 内置 STL 数据库 + 用户片段。
